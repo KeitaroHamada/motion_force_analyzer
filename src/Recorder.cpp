@@ -1,0 +1,58 @@
+// Recorder.cpp
+#include "Recorder.h"
+#include <fstream>
+#include <chrono>
+#include <thread>
+
+Recorder::Recorder(DataBus& bus) : bus_(bus) {}
+
+Recorder::~Recorder() { stop(); }
+
+bool Recorder::start(const std::string& path, double sampleHz) {
+    if (recording_.load()) return false;
+    path_ = path;
+    rows_.store(0);
+    recording_.store(true);
+    thread_ = std::thread(&Recorder::loop, this, sampleHz);
+    return true;
+}
+
+void Recorder::stop() {
+    recording_.store(false);
+    if (thread_.joinable()) thread_.join();
+}
+
+void Recorder::loop(double sampleHz) {
+    std::ofstream ofs(path_, std::ios::out | std::ios::trunc);
+    if (!ofs) { recording_.store(false); return; }
+
+    int nCh = bus_.channelCount();
+
+    // ヘッダ
+    ofs << "time_s";
+    for (int c = 0; c < nCh; ++c) ofs << "," << bus_.channelName(c);
+    ofs << "\n";
+
+    const double periodMs = 1000.0 / sampleHz;
+    auto next = std::chrono::steady_clock::now();
+
+    while (recording_.load()) {
+        double t = NowSeconds();
+        ofs << t;
+        for (int c = 0; c < nCh; ++c) {
+            Sample s{};
+            bool ok = false;
+            const Channel* ch = bus_.channel(c);
+            if (ch) ok = ch->latest(s);
+            if (ok) ofs << "," << s.v;
+            else    ofs << ",";
+        }
+        ofs << "\n";
+        rows_.fetch_add(1);
+
+        next += std::chrono::microseconds((long long)(periodMs * 1000.0));
+        std::this_thread::sleep_until(next);
+    }
+    ofs.flush();
+    ofs.close();
+}
