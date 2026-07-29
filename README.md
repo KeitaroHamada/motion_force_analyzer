@@ -1,10 +1,14 @@
-# Squat Analyzer Viewer
+# Motion Force Analyzer
 
-Motive(NatNet)と Arduino(床反力計)からのデータを低遅延で受信し、
+モーションキャプチャ(NatNet)と床反力計(Arduino)のデータを低遅延で受信し、
 リアルタイム表示・記録・再生・相関解析を行う C++ デスクトップアプリ。
 
+**主目的は心肺蘇生(胸骨圧迫)の動作評価**。姿勢と発揮される力の関係を定量化し、
+力損失の少ない効果的な圧迫動作の指標を探る。動作と力を同期計測する汎用的な仕組みのため、
+スクワットなど他の動作解析にも応用できる。
+
 - UI: Dear ImGui + ImPlot(高FPSリアルタイムグラフ)
-- ウィンドウ: GLFW + OpenGL3
+- ウィンドウ/GL: GLFW + OpenGL3 + glad
 - Full HD / 4K 両対応(DPIスケーリング)
 - スレッド分離で低遅延(NatNet受信 / Serial受信 / 記録を別スレッド化)
 
@@ -13,6 +17,7 @@ Motive(NatNet)と Arduino(床反力計)からのデータを低遅延で受信�
 ## 機能
 
 - **Live モード**: NatNet と Serial から受信し、時系列グラフに表示
+  - NatNet は Skeleton(ボーン指定)/ Rigid Body(ID指定)を切替可能
 - **記録**: 全チャンネルをワイド形式 CSV に保存(別スレッド書き込み)
 - **Replay モード**: 保存した CSV を読み込んで再生(速度調整・シーク)
 - **X-Y プロット**: 任意の2チャンネルの相関(ヒステリシスループ)
@@ -26,57 +31,45 @@ Motive(NatNet)と Arduino(床反力計)からのデータを低遅延で受信�
 vcpkg install glfw3 imgui[core,glfw-binding,opengl3-binding] implot glad
 ```
 
-- `glad`: OpenGL 関数ローダ。main.cpp は glad を使用。
-  - もし vcpkg の imgui バインディングが別のローダ(gl3w 等)を前提にしている場合は、
-    main.cpp の `#include <glad/glad.h>` と `gladLoadGLLoader(...)` を
-    そのローダに合わせて置き換える。
-
-- NatNet SDK は vcpkg にないため、CMakeLists.txt の `NATNET_ROOT` を実際のパスに設定:
-  ```
-  C:/Users/r04i28/Documents/NatNet_SDK_4.4_windows/NatNetSDK
-  ```
-  ライブラリ名は環境に合わせて `NatNetLib.lib` / `NatNetLibClient.lib` を確認。
+NatNet SDK は vcpkg にないため、CMakeLists.txt の `NATNET_ROOT` を実際のパスに設定。
+ライブラリ名 / DLL名 は環境により異なるため、リンクエラー時は CMake キャッシュで
+`NATNET_LIB_NAME` / `NATNET_DLL_NAME` を変更する
+(例: `NatNetLibClient.lib` / `NatNetML.dll`)。
 
 ---
 
-## ビルド手順
+## ビルド
 
+Visual Studio で「フォルダを開く」→ CMake設定でvcpkgツールチェーンを指定 →
+構成を x64 にして Ctrl+Shift+B。
+
+またはコマンドラインで:
 ```bat
-:: プロジェクトルートで
-cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE=C:/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake
-
+cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
 cmake --build build --config Release
 ```
 
-出力: `build/Release/SquatViewer.exe`
-`NatNetLib.dll` は POST_BUILD で自動コピーされる。
+出力: `MotionForceAnalyzer.exe`(NatNet DLL は自動コピー)
 
 ---
 
 ## 使い方
 
 ### Live(測定)
-1. Motive を起動、Skeleton をトラッキング、Streaming ON(Multicast, 127.0.0.1)
+1. Motive 起動、トラッキング、Streaming ON(Multicast, 127.0.0.1、Skeleton/RigidBody を配信)
 2. Arduino に `arduino_force_plate_read.ino` を書き込み、USB 接続
    (Arduino IDE のシリアルモニタは閉じる)
-3. SquatViewer.exe 起動
-4. **Live** モードで:
-   - COM Port を入力(例 COM7)→ **Connect Serial**
-   - **Connect NatNet**
-   - Bone Index を確認(Hip は通常 0。Skeleton bone layout を開いて確認)
-5. 時系列グラフに Hip.Y と Force.V が表示される
-6. 記録するなら CSV Path を決めて **● Start Rec** → 終了で **■ Stop Rec**
+3. アプリ起動 → Live モードで:
+   - COM Port を入力 → Connect Serial
+   - Track で Skeleton / Rigid Body を選択、ID/Bone を設定 → Connect NatNet
+   - "Motive assets layout" を開いて対象の ID / bone を確認
+4. 時系列グラフに Target.Y と Force.V が表示される
+5. 記録: CSV Path を決めて Start Rec → 終了で Stop Rec
 
 ### Replay(再生)
-1. **Replay** モードに切替
-2. Load CSV にファイルパスを入れて **Load**
-3. **Play** で再生、Speed / Seek で操作
-4. X-Y プロットのチャンネルを選んで相関を観察
-
-### X-Y 相関
-- 右側の "X ch" / "Y ch" で任意チャンネルを選択
-- スクワットのヒステリシスループが描かれる
-- 下に相関係数 r が表示される
+1. Replay モード → Load CSV → Play
+2. Speed / Seek で操作
+3. X ch / Y ch を選んで相関を観察
 
 ---
 
@@ -84,33 +77,7 @@ cmake --build build --config Release
 
 | チャンネル | 内容 |
 |---|---|
-| Hip.X / Hip.Y / Hip.Z | 対象ボーンの座標 [m] |
+| Target.X / Target.Y / Target.Z | 対象ボーン/剛体の座標 [m] |
 | Force.raw | ADC 生値 (0..4095) |
 | Force.V | 電圧 [V] |
 | Force.N | 力 [N](校正係数設定時のみ) |
-
-将来チャンネルを増やすには、`NatNetSource` / `SerialSource` で
-`bus_.addChannel("名前")` を追加し、`push` するだけ。
-UI 側は自動的に全チャンネルを列挙する。
-
----
-
-## 注意点 / 既知の制約
-
-- **X-Y の時刻同期**: 現状は2チャンネルの「点数を揃えるだけ」の素朴なペアリング。
-  厳密な同期には時刻補間が必要(Phase 2 で追加予定)。
-- Serial の受信時刻はスレッド側で `NowSeconds()` を打つため、
-  USB バッファリングによる数ms のジッタは残る。
-- NatNet と Serial の時刻はどちらも同一 `steady_clock` 基準なので、
-  同一時間軸で比較可能。
-
----
-
-## 今後の拡張(Phase 2 / 3)
-
-- 時刻補間による厳密な XY 同期
-- チャンネル表示 ON/OFF チェックボックス
-- グラフのズーム/パン(ImPlot 標準機能で既に可能)
-- スクリーンショット / 動画エクスポート
-- 力への校正係数入力 UI
-- 複数ボーン(膝・頭)の同時取得
