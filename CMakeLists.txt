@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(SquatViewer LANGUAGES CXX)
+project(MotionForceAnalyzer LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,7 +24,7 @@ set(NATNET_INCLUDE "${NATNET_ROOT}/include")
 set(NATNET_LIB_DIR "${NATNET_ROOT}/lib/x64")
 
 # ---- 実行ファイル ----
-add_executable(SquatViewer
+add_executable(MotionForceAnalyzer
     src/main.cpp
     src/DataBus.cpp
     src/NatNetSource.cpp
@@ -33,12 +33,12 @@ add_executable(SquatViewer
     src/Player.cpp
 )
 
-target_include_directories(SquatViewer PRIVATE
+target_include_directories(MotionForceAnalyzer PRIVATE
     src
     "${NATNET_INCLUDE}"
 )
 
-target_link_libraries(SquatViewer PRIVATE
+target_link_libraries(MotionForceAnalyzer PRIVATE
     glfw
     imgui::imgui
     implot::implot
@@ -49,17 +49,17 @@ target_link_libraries(SquatViewer PRIVATE
 
 # moodycamel が vcpkg で見つかればリンク、なければヘッダを src に置く
 if(unofficial-concurrentqueue_FOUND)
-    target_link_libraries(SquatViewer PRIVATE unofficial::concurrentqueue::concurrentqueue)
+    target_link_libraries(MotionForceAnalyzer PRIVATE unofficial::concurrentqueue::concurrentqueue)
 endif()
 
 # ---- NatNet DLL を出力ディレクトリにコピー ----
-add_custom_command(TARGET SquatViewer POST_BUILD
+add_custom_command(TARGET MotionForceAnalyzer POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${NATNET_LIB_DIR}/NatNetLib.dll"
-        "$<TARGET_FILE_DIR:SquatViewer>"
+        "$<TARGET_FILE_DIR:MotionForceAnalyzer>"
 )
 
 if(MSVC)
-    target_compile_options(SquatViewer PRIVATE /utf-8 /W3)
-    target_compile_definitions(SquatViewer PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    target_compile_options(MotionForceAnalyzer PRIVATE /utf-8 /W3)
+    target_compile_definitions(MotionForceAnalyzer PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
 endif()

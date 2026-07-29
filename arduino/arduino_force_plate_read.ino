@@ -2,7 +2,7 @@
 // Arduino GIGA R1 WiFi 用
 //
 // 床反力計のアナログ出力電圧 (最大 ~600mV) を ADC で読み取り、
-// シリアル経由で PC (SquatViewer) に送信する。
+// シリアル経由で PC (MotionForceAnalyzer) に送信する。
 //
 // 接続:
 //   * 床反力計のアナログ出力 → GIGA の A0 ピン

@@ -1,5 +1,5 @@
 // main.cpp
-// Squat Analyzer Viewer
+// Motion Force Analyzer
 //   * リアルタイム表示 (Live)
 //   * 記録 → CSV
 //   * CSV 読み込み → 再生 (Replay)
@@ -72,7 +72,7 @@ int main(int, char**) {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
 
-    GLFWwindow* window = glfwCreateWindow(1600, 900, "Squat Analyzer Viewer", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(1600, 900, "Motion Force Analyzer", nullptr, nullptr);
     if (!window) { glfwTerminate(); return 1; }
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1); // vsync (60 or 144Hz)
