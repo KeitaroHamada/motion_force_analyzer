@@ -23,14 +23,24 @@ set(NATNET_ROOT "C:/Users/r04i28/Documents/NatNet_SDK_4.4_windows/NatNetSDK"
 set(NATNET_INCLUDE "${NATNET_ROOT}/include")
 set(NATNET_LIB_DIR "${NATNET_ROOT}/lib/x64")
 
+# ---- GL7000 SDK (床反力計をUSB直結で収録する場合、手動でパス指定) ----
+# gtcusbr.dll は 64bit 版に import lib (.lib) が同梱されていないため、
+# GL7000Source.cpp 内で LoadLibrary/GetProcAddress により動的ロードする。
+# ここではビルド後に DLL を出力先へコピーするためだけにパスを使う。
+set(GL7000_SDK_ROOT "${CMAKE_SOURCE_DIR}/GL7000_SDK"
+    CACHE PATH "Path to GL7000 SDK root (USB/64bit DLL/gtcusbr.dll を含む)")
+set(GL7000_USB_DLL "${GL7000_SDK_ROOT}/USB/64bit DLL/gtcusbr.dll")
+
 # ---- 実行ファイル ----
 add_executable(MotionForceAnalyzer
     src/main.cpp
     src/DataBus.cpp
     src/NatNetSource.cpp
     src/SerialSource.cpp
+    src/GL7000Source.cpp
     src/Recorder.cpp
     src/Player.cpp
+    src/Metronome.cpp
 )
 
 target_include_directories(MotionForceAnalyzer PRIVATE
@@ -45,6 +55,7 @@ target_link_libraries(MotionForceAnalyzer PRIVATE
     glad::glad
     OpenGL::GL
     "${NATNET_LIB_DIR}/NatNetLib.lib"
+    winmm
 )
 
 # moodycamel が vcpkg で見つかればリンク、なければヘッダを src に置く
@@ -58,6 +69,18 @@ add_custom_command(TARGET MotionForceAnalyzer POST_BUILD
         "${NATNET_LIB_DIR}/NatNetLib.dll"
         "$<TARGET_FILE_DIR:MotionForceAnalyzer>"
 )
+
+# ---- gtcusbr.dll (GL7000 USB通信用) を出力ディレクトリにコピー ----
+if(EXISTS "${GL7000_USB_DLL}")
+    add_custom_command(TARGET MotionForceAnalyzer POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${GL7000_USB_DLL}"
+            "$<TARGET_FILE_DIR:MotionForceAnalyzer>"
+    )
+else()
+    message(WARNING "GL7000_USB_DLL が見つかりません: ${GL7000_USB_DLL}"
+        " (GL7000Source::start() は実行時に gtcusbr.dll のロードに失敗します)")
+endif()
 
 if(MSVC)
     target_compile_options(MotionForceAnalyzer PRIVATE /utf-8 /W3)

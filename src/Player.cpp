@@ -18,16 +18,25 @@ bool Player::load(const std::string& path) {
     std::ifstream ifs(path);
     if (!ifs) return false;
 
-    names_.clear(); time_.clear(); timeNorm_.clear(); values_.clear();
+    names_.clear(); time_.clear(); timeNorm_.clear(); values_.clear(); sampleTimes_.clear();
 
     std::string line;
     // ヘッダ
     if (!std::getline(ifs, line)) return false;
     auto header = splitCsv(line);
     if (header.size() < 2) return false;
-    // header[0] = "time_s", 以降がチャンネル名
-    for (size_t i = 1; i < header.size(); ++i) names_.push_back(header[i]);
+    // header[0] = "time_s", 以降は "<name>,<name>_t" のペア(Recorderが出力する形式)。
+    // 値列のインデックス(cols内)を覚えておき、対応する _t 列と併せて読む。
+    std::vector<size_t> valueCol; // cols 内のインデックス(値)
+    for (size_t i = 1; i < header.size(); ++i) {
+        bool isTimeCol = header[i].size() > 2 &&
+                         header[i].compare(header[i].size() - 2, 2, "_t") == 0;
+        if (isTimeCol) continue; // _t 列は名前一覧には出さない
+        names_.push_back(header[i]);
+        valueCol.push_back(i);
+    }
     values_.resize(names_.size());
+    sampleTimes_.resize(names_.size());
 
     // データ行
     while (std::getline(ifs, line)) {
@@ -40,11 +49,17 @@ bool Player::load(const std::string& path) {
         time_.push_back(t);
 
         for (size_t c = 0; c < names_.size(); ++c) {
-            double v = 0.0;
-            if (c + 1 < cols.size() && !cols[c + 1].empty()) {
-                try { v = std::stod(cols[c + 1]); } catch (...) { v = 0.0; }
+            size_t vi = valueCol[c];
+            size_t ti = vi + 1; // Recorder は値の直後に _t を書く
+            double v = 0.0, st = t; // _t が無い/空なら time_s で代用
+            if (vi < cols.size() && !cols[vi].empty()) {
+                try { v = std::stod(cols[vi]); } catch (...) { v = 0.0; }
+            }
+            if (ti < cols.size() && !cols[ti].empty()) {
+                try { st = std::stod(cols[ti]); } catch (...) { st = t; }
             }
             values_[c].push_back(v);
+            sampleTimes_[c].push_back(st);
         }
     }
 

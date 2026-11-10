@@ -1,0 +1,56 @@
+// GL7000Source.h
+// Graphtec GL7000 データロガーに USB (gtcusbr.dll) 経由で接続し、
+// アンプ入力チャンネルの電圧を "Force.V"/"Force.N" として DataBus に push する。
+// 専用スレッドで ":MEAS:OUTP:ONECSV?" をポーリングし続ける。
+//
+// gtcusbr.dll は 64bit 版のみ提供され、対応する import lib (.lib) が
+// SDK に含まれていないため、実行時に LoadLibrary/GetProcAddress で
+// 関数を解決する(静的リンクしない)。
+
+#pragma once
+#include <string>
+#include <thread>
+#include <atomic>
+#include "DataBus.h"
+
+class GL7000Source {
+public:
+    GL7000Source(DataBus& bus);
+    ~GL7000Source();
+
+    // channel: アンプ入力指定 (例 "CH1-1" = Analog Unit1 CH1)
+    // range:   入力レンジ (例 "1V", "500MV")
+    // sampleInterval: ":DATA:SAMP" に渡すサンプル間隔 (例 "10MS")
+    bool start(const std::string& channel = "CH1-1",
+               const std::string& range = "1V",
+               const std::string& sampleInterval = "10MS");
+    void stop();
+
+    bool connected() const { return connected_.load(); }
+    std::string idn() const { return idn_; }
+    std::string lastError() const { return lastError_; }
+
+    // 力に変換したい場合は係数を設定 (0 なら Force.N は push しない)
+    void setForceCalibration(double voltToNewton) { voltToNewton_ = voltToNewton; }
+
+    int chVolt  = -1;   // Force.V
+    int chForce = -1;   // Force.N
+
+private:
+    bool loadDll();
+    bool rawWrite(const std::string& s);
+    bool rawReadLine(std::string& out, unsigned long timeoutMs);
+    bool sendCommand(const std::string& cmd);
+    bool sendQuery(const std::string& cmd, std::string& response);
+    void pollLoop();
+
+    DataBus&          bus_;
+    void*             device_ = nullptr;   // HANDLE (gtcusbr)
+    std::thread       thread_;
+    std::atomic<bool> running_{false};
+    std::atomic<bool> connected_{false};
+
+    double      voltToNewton_ = 0.0;
+    std::string idn_;
+    std::string lastError_;
+};

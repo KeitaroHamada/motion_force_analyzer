@@ -21,6 +21,7 @@
 ```
 [被験者] --胸骨圧迫--> [光学式MC: OptiTrack/Motive] --NatNet(UDP,localhost)--> [PC]
 [被験者] --荷重-------> [床反力計] --アナログ電圧--> [Arduino GIGA R1: ADC] --シリアル(USB)--> [PC]
+                                     └-アナログ電圧--> [Graphtec GL7000: アンプ] --USB(gtcusbr.dll)--> [PC]  (どちらかを選択)
 [PC]: 自作アプリ MotionForceAnalyzer (C++ / Dear ImGui + ImPlot)
       リアルタイム表示 / 記録(CSV) / 再生 / 相関解析
 ```
@@ -32,6 +33,8 @@
 - ウィンドウ/GL: GLFW + OpenGL3 + glad
 - モーキャプ受信: NatNet SDK 4.x (C++)
 - シリアル: Windows API (CreateFile/ReadFile)
+- GL7000: Graphtec USB DLL (gtcusbr.dll, LoadLibrary で動的ロード)
+- メトロノーム音: winmm
 - ビルド: CMake + vcpkg + Visual Studio (フォルダを開く方式)
 - バージョン管理: git + GitHub (private リポジトリ motion_force_analyzer)
 
@@ -39,7 +42,8 @@
 
 ```
 motion_force_analyzer/
-├ CMakeLists.txt          vcpkg依存 + NatNet SDK手動リンク
+├ CMakeLists.txt          vcpkg依存 + NatNet SDK手動リンク + gtcusbr.dll コピー
+├ GL7000_SDK/             GL7000 SDK (gitignore 対象。各環境で手元に配置)
 ├ CLAUDE.md               このファイル
 ├ README.md               使い方
 ├ SETUP.md                git/GitHub/Claude Code移行手順
@@ -51,6 +55,8 @@ motion_force_analyzer/
    ├ DataBus.h/.cpp       中央データストア (チャンネルごとのリングバッファ)
    ├ NatNetSource.h/.cpp  Motive受信スレッド (Skeleton/RigidBody両対応)
    ├ SerialSource.h/.cpp  Arduino受信スレッド
+   ├ GL7000Source.h/.cpp  GL7000 USB ポーリングスレッド (":MEAS:OUTP:ONECSV?")
+   ├ Metronome.h/.cpp     CPR用メトロノーム (別スレッドでクリック音)
    ├ Recorder.h/.cpp      CSV記録 (別スレッド)
    └ Player.h/.cpp        CSV再生
 ```
@@ -71,6 +77,9 @@ motion_force_analyzer/
 - **学校ネットワークはプロキシ経由**: `http://http-p.srv.cc.suzuka-ct.ac.jp:8080`
   git/npm/vcpkg などのダウンロードでプロキシ設定が必要な場合がある。
   PowerShell だと npm.ps1 実行がブロックされるので cmd を使うか実行ポリシーを変更。
+- **GL7000 SDK**: CMake 変数 `GL7000_SDK_ROOT`(既定 `<repo>/GL7000_SDK`)。
+  `USB/64bit DLL/gtcusbr.dll` をビルド後に出力先へコピーする。64bit版は import lib が
+  無いため静的リンクせず、`GL7000Source.cpp` で LoadLibrary/GetProcAddress する。
 
 ## ハードウェア構成の実測メモ
 
@@ -79,8 +88,9 @@ motion_force_analyzer/
 - 過去に GIGA の DAC 出力テストを実施済み(A13=DAC1 を使用、A12は不調だった)。
 - GIGA の書き込みは DFU モードのドライバが必要で、Zadig で WinUSB を導入して解決した経緯あり。
 - Arduino スケッチのシリアルは 115200 bps。出力形式は "F<adc値>,<ms>\n"。
+- GL7000 での床反力計の実配線は **Analog Unit2 CH3 (`CH2-3`)**。UI 既定値: レンジ `1V`、サンプル間隔 `10MS`。
 
-## アプリ (MotionForceAnalyzer) の現状 (Phase 1 完了)
+## アプリ (MotionForceAnalyzer) の現状 (Phase 1 完了 / Phase 2 進行中)
 
 実装済み:
 - Live モード: NatNet + Serial を別スレッド受信 → 時系列グラフ表示
@@ -89,6 +99,19 @@ motion_force_analyzer/
 - 記録: 全チャンネルをワイド形式CSVに別スレッド書き込み
 - Replay モード: CSV読込 → Play/Pause/Speed/Seek
 - X-Yプロット + 統計(平均/標準偏差/相関係数)
+
+Phase 2 で追加:
+- 床反力の入力ソースを UI で切替: Serial (Arduino) / GL7000 (USB直結)
+- CPR メトロノーム: 既定 110 BPM (40〜180)、30拍ごとにアクセント音 (30:2)、拍の点滅表示
+- CSV に各チャンネルの実サンプル時刻列 `<name>_t` を追加 (`time_s` は記録ループのポーリング時刻)。
+  遅延解析に記録ループのジッタが混入しないようにするため。Player は `sampleTimes(c)` で取得、
+  `_t` 列の無い旧形式 CSV も読める。
+- 時系列プロットの Y 軸固定 (Fix Y range / Y min / Y max)
+- ヘッドレス自動運転用 CLI 引数: `--serial COMx` `--track skeleton|rigidbody` `--id N`
+  `--bone N` `--record path.csv` `--record-hz N` `--autostart` `--duration SEC`
+  `--status path.json`(既定 `status.json`、`""` で無効)
+- `status.json` に接続状況・記録状況・各チャンネル最新値を約5Hzで書き出す
+  (Claude など外部プロセスから GUI の状態を確認するため)
 
 チャンネル: Target.X/Y/Z (MC), Force.raw/V/N (床反力)
 

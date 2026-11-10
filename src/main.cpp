@@ -18,16 +18,20 @@
 #include "implot.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <fstream>
 
 #include "DataBus.h"
 #include "NatNetSource.h"
 #include "SerialSource.h"
+#include "GL7000Source.h"
 #include "Recorder.h"
 #include "Player.h"
+#include "Metronome.h"
 
 // ---- 統計ユーティリティ ----
 struct Stats {
@@ -65,7 +69,49 @@ static double correlation(const std::vector<double>& a, const std::vector<double
 // ---- アプリ状態 ----
 enum class Mode { Live, Replay };
 
-int main(int, char**) {
+// ---- ヘッドレス自動運転用の CLI 引数 ----
+// GUI を手でクリックできない環境(スクリプト起動)から、接続・記録開始・
+// 一定時間後の自動停止までを行うためのオプション。指定が無ければ従来通り
+// 手動操作の Live 画面が開くだけで、挙動は変わらない。
+struct CliArgs {
+    std::string serial;              // --serial COM7
+    bool        trackSet = false;    // --track skeleton|rigidbody
+    int         track = 0;
+    bool        idSet = false;       // --id N (rigidBodyId / skeletonId 共通)
+    int         id = 1;
+    bool        boneSet = false;     // --bone N (skeleton のボーン index)
+    int         bone = 0;
+    std::string record;              // --record path.csv
+    bool        recordHzSet = false; // --record-hz N
+    double      recordHz = 1000.0;
+    bool        autostart = false;   // --autostart
+    bool        durationSet = false; // --duration SEC (指定時に自動停止・自動終了)
+    double      duration = 60.0;
+    std::string status = "status.json"; // --status path.json ("" で無効)
+};
+
+static CliArgs parseArgs(int argc, char** argv) {
+    CliArgs a;
+    for (int i = 1; i < argc; ++i) {
+        std::string s = argv[i];
+        auto val = [&](const char* def) -> std::string {
+            return (i + 1 < argc) ? std::string(argv[++i]) : std::string(def);
+        };
+        if      (s == "--serial")     a.serial = val("");
+        else if (s == "--track")      { a.trackSet = true; a.track = (val("rigidbody") == "skeleton") ? 0 : 1; }
+        else if (s == "--id")         { a.idSet = true; a.id = std::atoi(val("1").c_str()); }
+        else if (s == "--bone")       { a.boneSet = true; a.bone = std::atoi(val("0").c_str()); }
+        else if (s == "--record")     a.record = val("");
+        else if (s == "--record-hz")  { a.recordHzSet = true; a.recordHz = std::atof(val("1000").c_str()); }
+        else if (s == "--autostart")  a.autostart = true;
+        else if (s == "--duration")   { a.durationSet = true; a.duration = std::atof(val("60").c_str()); }
+        else if (s == "--status")     a.status = val("status.json");
+    }
+    return a;
+}
+
+int main(int argc, char** argv) {
+    CliArgs cli = parseArgs(argc, argv);
     // ---- GLFW / OpenGL 初期化 ----
     if (!glfwInit()) { std::fprintf(stderr, "glfwInit failed\n"); return 1; }
     const char* glsl_version = "#version 130";
@@ -104,12 +150,18 @@ int main(int, char**) {
     DataBus       bus;
     NatNetSource  natnet(bus);
     SerialSource  serial(bus);
+    GL7000Source  gl7000(bus);
     Recorder      recorder(bus);
     Player        player;
+    Metronome     metronome;
 
     // UI 状態
     Mode   mode = Mode::Live;
     char   comPort[16]   = "COM7";
+    int    forceInputMode = 0;         // 0=Serial(Arduino), 1=GL7000(USB)
+    char   gl7000Channel[16]  = "CH2-3";  // 床反力計の実配線 (Analog Unit2 CH3)
+    char   gl7000Range[16]    = "1V";
+    char   gl7000SampInt[16]  = "10MS";
     int    trackMode     = 0;       // 0=Skeleton, 1=RigidBody
     int    skeletonId    = 1;
     int    boneIndex     = 0;
@@ -120,6 +172,23 @@ int main(int, char**) {
     double recordHz      = 200.0;
     bool   paused        = false;
 
+    // CLI 引数によるデフォルト値の上書き(ヘッドレス自動運転用)
+    if (!cli.serial.empty()) std::snprintf(comPort, sizeof(comPort), "%s", cli.serial.c_str());
+    if (cli.trackSet)        trackMode = cli.track;
+    if (cli.idSet)          { rigidBodyId = cli.id; skeletonId = cli.id; }
+    if (cli.boneSet)         boneIndex = cli.bone;
+    if (!cli.record.empty()) std::snprintf(csvPath, sizeof(csvPath), "%s", cli.record.c_str());
+    if (cli.recordHzSet)     recordHz = cli.recordHz;
+
+    bool   autoConnectIssued  = false;
+    bool   autoRecordStarted  = false;
+    double autoRecordStartAt  = 0.0;
+    double lastStatusWriteAt  = 0.0;
+
+    // メトロノーム状態
+    float  metronomeBpm      = 110.0f;  // AHA推奨: 100-120
+    int    metronomeCycleLen = 30;      // 30:2 (圧迫30回ごとに換気)
+
     // 再生状態
     double playPos   = 0.0;
     double playSpeed = 1.0;
@@ -128,11 +197,72 @@ int main(int, char**) {
     // XY 用チャンネル選択
     int xyChX = -1, xyChY = -1;
 
+    // 時系列プロットのY軸レンジ (GL7000等、電圧チャンネルの振れ幅に合わせて固定したい場合用)
+    bool   fixedYRange = true;
+    double plotYMin = -1.0;
+    double plotYMax = 3.0;
+
     // スナップショット用バッファ (再利用してアロケーション回避)
     std::vector<double> tA, vA, tB, vB;
 
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
+
+        // ---- ヘッドレス自動運転(--autostart) ----
+        // Serial/NatNet 接続 → 両方つながったら記録開始 → --duration 経過で
+        // 記録停止しウィンドウを閉じる、という一連の流れをボタン操作なしで行う。
+        // trackMode/skeletonId/boneIndex/rigidBodyId は下の Live UI ブロックで
+        // 毎フレーム natnet.setXxxTarget() に反映されるので、ここでは
+        // start()/stop() の呼び出しだけ行えばよい。
+        if (cli.autostart && mode == Mode::Live) {
+            if (!autoConnectIssued) {
+                if (!serial.connected()) serial.start(comPort, 115200);
+                if (!natnet.connected()) natnet.start();
+                autoConnectIssued = true;
+            }
+            if (!autoRecordStarted && serial.connected() && natnet.connected() && !recorder.recording()) {
+                recorder.start(csvPath, recordHz);
+                autoRecordStarted = true;
+                autoRecordStartAt = NowSeconds();
+            }
+            if (autoRecordStarted && cli.durationSet && recorder.recording() &&
+                (NowSeconds() - autoRecordStartAt) >= cli.duration) {
+                recorder.stop();
+                glfwSetWindowShouldClose(window, true);
+            }
+        }
+
+        // ---- 状態ファイル出力(--status, 既定 status.json) ----
+        // Claude からはこの GUI を操作できないため、外部プロセスが
+        // 接続状況・記録状況・各チャンネル最新値を確認できるように
+        // 5Hz 程度でファイルに書き出す。
+        if (!cli.status.empty()) {
+            double nowStatus = NowSeconds();
+            if (nowStatus - lastStatusWriteAt >= 0.2) {
+                lastStatusWriteAt = nowStatus;
+                std::ofstream sf(cli.status, std::ios::out | std::ios::trunc);
+                if (sf) {
+                    sf << "{\n";
+                    sf << "  \"serial_connected\": " << (serial.connected() ? "true" : "false") << ",\n";
+                    sf << "  \"gl7000_connected\": " << (gl7000.connected() ? "true" : "false") << ",\n";
+                    sf << "  \"natnet_connected\": " << (natnet.connected() ? "true" : "false") << ",\n";
+                    sf << "  \"recording\": " << (recorder.recording() ? "true" : "false") << ",\n";
+                    sf << "  \"rows_written\": " << recorder.rowsWritten() << ",\n";
+                    sf << "  \"channels\": {\n";
+                    int nCh = bus.channelCount();
+                    for (int c = 0; c < nCh; ++c) {
+                        Sample s{};
+                        const Channel* ch = bus.channel(c);
+                        bool ok = ch && ch->latest(s);
+                        sf << "    \"" << bus.channelName(c) << "\": " << (ok ? s.v : 0.0)
+                           << (c + 1 < nCh ? ",\n" : "\n");
+                    }
+                    sf << "  }\n";
+                    sf << "}\n";
+                }
+            }
+        }
+
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
@@ -153,18 +283,52 @@ int main(int, char**) {
         if (ImGui::RadioButton("Replay", mode == Mode::Replay)) mode = Mode::Replay;
 
         if (mode == Mode::Live) {
-            // --- Serial 接続 ---
-            ImGui::SetNextItemWidth(200);
-            ImGui::InputText("COM Port", comPort, sizeof(comPort));
+            // --- 床反力計 入力ソース選択 (Arduino Serial / GL7000 USB直結) ---
+            ImGui::Text("Force input:");
             ImGui::SameLine();
-            if (!serial.connected()) {
-                if (ImGui::Button("Connect Serial")) serial.start(comPort, 115200);
+            if (ImGui::RadioButton("Serial (Arduino)", forceInputMode == 0)) forceInputMode = 0;
+            ImGui::SameLine();
+            if (ImGui::RadioButton("GL7000 (USB)", forceInputMode == 1)) forceInputMode = 1;
+
+            if (forceInputMode == 0) {
+                // --- Serial 接続 ---
+                ImGui::SetNextItemWidth(200);
+                ImGui::InputText("COM Port", comPort, sizeof(comPort));
+                ImGui::SameLine();
+                if (!serial.connected()) {
+                    if (ImGui::Button("Connect Serial")) serial.start(comPort, 115200);
+                } else {
+                    if (ImGui::Button("Disconnect Serial")) serial.stop();
+                }
+                ImGui::SameLine();
+                ImGui::TextColored(serial.connected() ? ImVec4(0,1,0,1) : ImVec4(1,0.4f,0.4f,1),
+                                   serial.connected() ? "Serial: OK" : "Serial: --");
             } else {
-                if (ImGui::Button("Disconnect Serial")) serial.stop();
+                // --- GL7000 (USB) 接続 ---
+                ImGui::SetNextItemWidth(100);
+                ImGui::InputText("Channel", gl7000Channel, sizeof(gl7000Channel));
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(90);
+                ImGui::InputText("Range", gl7000Range, sizeof(gl7000Range));
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(90);
+                ImGui::InputText("Sample", gl7000SampInt, sizeof(gl7000SampInt));
+                ImGui::SameLine();
+                if (!gl7000.connected()) {
+                    if (ImGui::Button("Connect GL7000"))
+                        gl7000.start(gl7000Channel, gl7000Range, gl7000SampInt);
+                } else {
+                    if (ImGui::Button("Disconnect GL7000")) gl7000.stop();
+                }
+                ImGui::SameLine();
+                ImGui::TextColored(gl7000.connected() ? ImVec4(0,1,0,1) : ImVec4(1,0.4f,0.4f,1),
+                                   gl7000.connected() ? "GL7000: OK" : "GL7000: --");
+                if (gl7000.connected() && !gl7000.idn().empty()) {
+                    ImGui::TextDisabled("IDN: %s", gl7000.idn().c_str());
+                } else if (!gl7000.lastError().empty()) {
+                    ImGui::TextColored(ImVec4(1,0.4f,0.4f,1), "%s", gl7000.lastError().c_str());
+                }
             }
-            ImGui::SameLine();
-            ImGui::TextColored(serial.connected() ? ImVec4(0,1,0,1) : ImVec4(1,0.4f,0.4f,1),
-                               serial.connected() ? "Serial: OK" : "Serial: --");
 
             // --- NatNet 追跡モード切替 ---
             ImGui::Text("Track:");
@@ -203,6 +367,62 @@ int main(int, char**) {
             if (!info.empty()) {
                 if (ImGui::CollapsingHeader("Motive assets layout")) {
                     ImGui::TextUnformatted(info.c_str());
+                }
+            }
+        }
+
+        // ====== CPR メトロノーム ======
+        ImGui::SeparatorText("CPR Metronome");
+        {
+            ImGui::SetNextItemWidth(200);
+            if (ImGui::SliderFloat("BPM", &metronomeBpm, 40.0f, 180.0f, "%.0f")) {
+                if (metronome.running()) metronome.setBpm(metronomeBpm);
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("(AHA推奨: 100-120)");
+
+            ImGui::SetNextItemWidth(150);
+            if (ImGui::InputInt("Compressions/cycle", &metronomeCycleLen)) {
+                if (metronomeCycleLen < 0) metronomeCycleLen = 0;
+                metronome.setCycleLength(metronomeCycleLen);
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("(30:2 で圧迫30回ごとに換気)");
+
+            if (!metronome.running()) {
+                if (ImGui::Button("Start Metronome")) {
+                    metronome.setBpm(metronomeBpm);
+                    metronome.setCycleLength(metronomeCycleLen);
+                    metronome.resetCount();
+                    metronome.start(metronomeBpm);
+                }
+            } else {
+                if (ImGui::Button("Stop Metronome")) metronome.stop();
+                ImGui::SameLine();
+                if (ImGui::Button("Reset Count")) metronome.resetCount();
+            }
+
+            // ---- ビート点滅表示 ----
+            ImGui::SameLine();
+            double sinceBeat = NowSeconds() - metronome.lastBeatTime();
+            bool flashOn = metronome.running() && metronome.beatCount() > 0 &&
+                           sinceBeat >= 0.0 && sinceBeat < 0.12;
+            ImVec4 flashColor = metronome.lastBeatWasAccent()
+                ? ImVec4(1.0f, 0.65f, 0.0f, 1.0f)   // アクセント(サイクル区切り): オレンジ
+                : ImVec4(0.2f, 0.85f, 0.3f, 1.0f);  // 通常拍: 緑
+            ImGui::ColorButton("##beat", flashOn ? flashColor : ImVec4(0.25f, 0.25f, 0.25f, 1.0f),
+                                ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop,
+                                ImVec2(28, 28));
+
+            uint64_t beatCnt = metronome.beatCount();
+            if (metronome.running() && beatCnt > 0) {
+                ImGui::SameLine();
+                int cl = metronome.cycleLength();
+                if (cl > 0) {
+                    int inCycle = (int)((beatCnt - 1) % (uint64_t)cl) + 1;
+                    ImGui::Text("Beat %llu  (%d/%d)", (unsigned long long)beatCnt, inCycle, cl);
+                } else {
+                    ImGui::Text("Beat %llu", (unsigned long long)beatCnt);
                 }
             }
         }
@@ -253,6 +473,14 @@ int main(int, char**) {
 
         ImGui::InputDouble("Window (s)", &windowSec, 1.0, 5.0, "%.1f");
 
+        ImGui::Checkbox("Fix Y range", &fixedYRange);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(100);
+        ImGui::InputDouble("Y min", &plotYMin, 0.0, 0.0, "%.2f");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(100);
+        ImGui::InputDouble("Y max", &plotYMax, 0.0, 0.0, "%.2f");
+
         // ====== メイングラフ領域 ======
         ImGui::SeparatorText("Plots");
         // 左右2分割: 時系列 と XY
@@ -262,8 +490,10 @@ int main(int, char**) {
         // ---- 左: 時系列 ----
         ImGui::BeginChild("timeseries", ImVec2(leftW, 0), true);
         if (ImPlot::BeginPlot("Time Series", ImVec2(-1, -1))) {
-            ImPlot::SetupAxes("time [s]", "value",
-                              ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+            ImPlotAxisFlags yFlags = fixedYRange ? ImPlotAxisFlags_None : ImPlotAxisFlags_AutoFit;
+            ImPlot::SetupAxes("time [s]", "value", ImPlotAxisFlags_AutoFit, yFlags);
+            if (fixedYRange)
+                ImPlot::SetupAxisLimits(ImAxis_Y1, plotYMin, plotYMax, ImGuiCond_Always);
 
             if (mode == Mode::Live) {
                 double now = NowSeconds();
@@ -404,8 +634,10 @@ int main(int, char**) {
     }
 
     // ---- 後片付け ----
+    metronome.stop();
     recorder.stop();
     serial.stop();
+    gl7000.stop();
     natnet.stop();
 
     ImGui_ImplOpenGL3_Shutdown();

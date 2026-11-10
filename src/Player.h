@@ -38,9 +38,18 @@ public:
     // 現在位置での値(補間なし・最近傍)
     double valueAt(int c, double sec) const;
 
+    // c 番目チャンネルが実際にサンプルを取得した元の時刻(<name>_t 列)。
+    // 記録ループのポーリング時刻(time_s/times())とは別の、遅延解析用の時刻。
+    const std::vector<double>& sampleTimes(int c) const {
+        static std::vector<double> empty;
+        if (c < 0 || c >= (int)sampleTimes_.size()) return empty;
+        return sampleTimes_[c];
+    }
+
 private:
-    std::vector<std::string>          names_;   // チャンネル名(time を除く)
-    std::vector<double>               time_;    // 元の time_s
-    std::vector<double>               timeNorm_;// 先頭 0 正規化
-    std::vector<std::vector<double>>  values_;  // [channel][row]
+    std::vector<std::string>          names_;       // チャンネル名(time を除く)
+    std::vector<double>               time_;        // 元の time_s
+    std::vector<double>               timeNorm_;    // 先頭 0 正規化
+    std::vector<std::vector<double>>  values_;      // [channel][row]
+    std::vector<std::vector<double>>  sampleTimes_; // [channel][row] 元のサンプル時刻(<name>_t)
 };
