@@ -86,8 +86,9 @@ void SerialSource::readLoop() {
                     double volt = (double)raw / maxCode * vref_;
                     bus_.push(chRaw,  now, (double)raw);
                     bus_.push(chVolt, now, volt);
-                    if (voltToNewton_ != 0.0)
-                        bus_.push(chForce, now, volt * voltToNewton_);
+                    double k = voltToNewton_.load();
+                    if (k != 0.0)
+                        bus_.push(chForce, now, (volt - zeroOffsetV_.load()) * k);
                 }
                 acc.clear();
             } else {

@@ -107,9 +107,12 @@ Phase 2 で追加:
   遅延解析に記録ループのジッタが混入しないようにするため。Player は `sampleTimes(c)` で取得、
   `_t` 列の無い旧形式 CSV も読める。
 - 時系列プロットの Y 軸固定 (Fix Y range / Y min / Y max)
+- 力の校正 UI: `Force.N = (Force.V - V0) * k`。k [N/V] と V0 [V] を入力、Zero ボタンで
+  直近 0.5 秒の Force.V 平均を V0 に設定。k=0 のときは Force.N を出さない。
+  Force.V は生電圧のまま(オフセットを引かない)。
 - ヘッドレス自動運転用 CLI 引数: `--serial COMx` `--track skeleton|rigidbody` `--id N`
   `--bone N` `--record path.csv` `--record-hz N` `--autostart` `--duration SEC`
-  `--status path.json`(既定 `status.json`、`""` で無効)
+  `--status path.json`(既定 `status.json`、`""` で無効) `--calib K` `--zero-offset V0`
 - `status.json` に接続状況・記録状況・各チャンネル最新値を約5Hzで書き出す
   (Claude など外部プロセスから GUI の状態を確認するため)
 
@@ -120,7 +123,6 @@ Phase 2 で追加:
 - **X-Yの時刻同期が素朴**: 現状は2チャンネルの点数を揃えるだけ。
   厳密な同期には共通時刻での補間が必要(最優先の改善候補)。
 - チャンネル表示ON/OFFのチェックボックス
-- 力への校正係数(V→N)の入力UI
 - 胸骨圧迫の評価指標(圧迫の深さ・テンポ・姿勢角度など)の算出
 - 剛体を床反力計に当てて衝撃を与え、MC信号と床反力信号の応答時間差(系のレイテンシ)を
   測る予備検証を行った。この遅延解析まわりを本アプリ内でも扱えるようにしたい。

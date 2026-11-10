@@ -23,8 +23,11 @@ public:
 
     int chRaw = -1;   // 生ADC値
     int chVolt = -1;  // 電圧
-    // 力に変換したい場合は係数を設定
-    void setForceCalibration(double voltToNewton) { voltToNewton_ = voltToNewton; }
+    // 力の校正: Force.N = (V - zeroOffsetV) * voltToNewton
+    // voltToNewton が 0 なら Force.N は push しない(未校正の値を N として出さない)。
+    // UI スレッドから書き、受信スレッドが読むので atomic。
+    void setForceCalibration(double voltToNewton) { voltToNewton_.store(voltToNewton); }
+    void setZeroOffset(double zeroOffsetV)        { zeroOffsetV_.store(zeroOffsetV); }
     int chForce = -1;
 
 private:
@@ -38,5 +41,6 @@ private:
 
     int    adcBits_ = 12;
     double vref_    = 3.3;
-    double voltToNewton_ = 0.0;  // 0 なら力チャンネルは電圧をそのまま入れない
+    std::atomic<double> voltToNewton_{0.0};  // [N/V]
+    std::atomic<double> zeroOffsetV_{0.0};   // 無負荷時の電圧 [V]
 };

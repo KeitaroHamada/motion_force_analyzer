@@ -88,6 +88,10 @@ struct CliArgs {
     bool        durationSet = false; // --duration SEC (指定時に自動停止・自動終了)
     double      duration = 60.0;
     std::string status = "status.json"; // --status path.json ("" で無効)
+    bool        calibSet = false;    // --calib K  (力の校正係数 [N/V])
+    double      calib = 0.0;
+    bool        zeroSet = false;     // --zero-offset V0 (無負荷時の電圧 [V])
+    double      zeroOffset = 0.0;
 };
 
 static CliArgs parseArgs(int argc, char** argv) {
@@ -106,6 +110,8 @@ static CliArgs parseArgs(int argc, char** argv) {
         else if (s == "--autostart")  a.autostart = true;
         else if (s == "--duration")   { a.durationSet = true; a.duration = std::atof(val("60").c_str()); }
         else if (s == "--status")     a.status = val("status.json");
+        else if (s == "--calib")      { a.calibSet = true; a.calib = std::atof(val("0").c_str()); }
+        else if (s == "--zero-offset"){ a.zeroSet = true; a.zeroOffset = std::atof(val("0").c_str()); }
     }
     return a;
 }
@@ -172,6 +178,12 @@ int main(int argc, char** argv) {
     double recordHz      = 200.0;
     bool   paused        = false;
 
+    // 力の校正: Force.N = (Force.V - forceZeroV) * forceVoltToNewton
+    double forceVoltToNewton = 0.0;   // [N/V] 0 なら Force.N を出さない
+    double forceZeroV        = 0.0;   // 無負荷時の電圧 [V]
+    double zeroAvgSec        = 0.5;   // Zero ボタンで平均を取る区間 [s]
+    std::string zeroMsg;
+
     // CLI 引数によるデフォルト値の上書き(ヘッドレス自動運転用)
     if (!cli.serial.empty()) std::snprintf(comPort, sizeof(comPort), "%s", cli.serial.c_str());
     if (cli.trackSet)        trackMode = cli.track;
@@ -179,6 +191,13 @@ int main(int argc, char** argv) {
     if (cli.boneSet)         boneIndex = cli.bone;
     if (!cli.record.empty()) std::snprintf(csvPath, sizeof(csvPath), "%s", cli.record.c_str());
     if (cli.recordHzSet)     recordHz = cli.recordHz;
+    if (cli.calibSet)        forceVoltToNewton = cli.calib;
+    if (cli.zeroSet)         forceZeroV = cli.zeroOffset;
+    // 接続直後のサンプルから反映されるよう、ループ前にも一度設定しておく
+    serial.setForceCalibration(forceVoltToNewton);
+    serial.setZeroOffset(forceZeroV);
+    gl7000.setForceCalibration(forceVoltToNewton);
+    gl7000.setZeroOffset(forceZeroV);
 
     bool   autoConnectIssued  = false;
     bool   autoRecordStarted  = false;
@@ -248,6 +267,8 @@ int main(int argc, char** argv) {
                     sf << "  \"natnet_connected\": " << (natnet.connected() ? "true" : "false") << ",\n";
                     sf << "  \"recording\": " << (recorder.recording() ? "true" : "false") << ",\n";
                     sf << "  \"rows_written\": " << recorder.rowsWritten() << ",\n";
+                    sf << "  \"force_calib_n_per_v\": " << forceVoltToNewton << ",\n";
+                    sf << "  \"force_zero_offset_v\": " << forceZeroV << ",\n";
                     sf << "  \"channels\": {\n";
                     int nCh = bus.channelCount();
                     for (int c = 0; c < nCh; ++c) {
@@ -329,6 +350,44 @@ int main(int argc, char** argv) {
                     ImGui::TextColored(ImVec4(1,0.4f,0.4f,1), "%s", gl7000.lastError().c_str());
                 }
             }
+
+            // --- 力の校正 (V → N) とゼロ点オフセット ---
+            ImGui::Text("Force calib:");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(120);
+            ImGui::InputDouble("k [N/V]", &forceVoltToNewton, 0.0, 0.0, "%.3f");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(120);
+            ImGui::InputDouble("V0 [V]", &forceZeroV, 0.0, 0.0, "%.5f");
+            ImGui::SameLine();
+            if (ImGui::Button("Zero")) {
+                // 無負荷状態で押す: 直近 zeroAvgSec 秒の Force.V 平均を V0 にする
+                int chV = bus.findChannel("Force.V");
+                const Channel* ch = (chV >= 0) ? bus.channel(chV) : nullptr;
+                std::vector<double> zt, zv;
+                if (ch) ch->snapshot(zt, zv, NowSeconds() - zeroAvgSec);
+                if (!zv.empty()) {
+                    double sum = 0.0;
+                    for (double v : zv) sum += v;
+                    forceZeroV = sum / (double)zv.size();
+                    char buf[96];
+                    std::snprintf(buf, sizeof(buf), "Zeroed: V0=%.5f V (%zu samples)",
+                                  forceZeroV, zv.size());
+                    zeroMsg = buf;
+                } else {
+                    zeroMsg = "Zero failed: no recent Force.V samples";
+                }
+            }
+            if (forceVoltToNewton == 0.0) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("(k=0: Force.N disabled)");
+            }
+            if (!zeroMsg.empty()) ImGui::TextDisabled("%s", zeroMsg.c_str());
+            // atomic store なので毎フレーム反映しても軽い
+            serial.setForceCalibration(forceVoltToNewton);
+            serial.setZeroOffset(forceZeroV);
+            gl7000.setForceCalibration(forceVoltToNewton);
+            gl7000.setZeroOffset(forceZeroV);
 
             // --- NatNet 追跡モード切替 ---
             ImGui::Text("Track:");

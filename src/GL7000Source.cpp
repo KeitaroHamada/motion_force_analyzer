@@ -162,7 +162,8 @@ void GL7000Source::pollLoop() {
         double volt = std::atof(line.c_str());
         double now = NowSeconds();
         bus_.push(chVolt, now, volt);
-        if (voltToNewton_ != 0.0)
-            bus_.push(chForce, now, volt * voltToNewton_);
+        double k = voltToNewton_.load();
+        if (k != 0.0)
+            bus_.push(chForce, now, (volt - zeroOffsetV_.load()) * k);
     }
 }

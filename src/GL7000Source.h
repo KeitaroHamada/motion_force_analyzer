@@ -30,8 +30,10 @@ public:
     std::string idn() const { return idn_; }
     std::string lastError() const { return lastError_; }
 
-    // 力に変換したい場合は係数を設定 (0 なら Force.N は push しない)
-    void setForceCalibration(double voltToNewton) { voltToNewton_ = voltToNewton; }
+    // 力の校正: Force.N = (V - zeroOffsetV) * voltToNewton
+    // voltToNewton が 0 なら Force.N は push しない。UI スレッドから書くので atomic。
+    void setForceCalibration(double voltToNewton) { voltToNewton_.store(voltToNewton); }
+    void setZeroOffset(double zeroOffsetV)        { zeroOffsetV_.store(zeroOffsetV); }
 
     int chVolt  = -1;   // Force.V
     int chForce = -1;   // Force.N
@@ -50,7 +52,8 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> connected_{false};
 
-    double      voltToNewton_ = 0.0;
+    std::atomic<double> voltToNewton_{0.0};  // [N/V]
+    std::atomic<double> zeroOffsetV_{0.0};   // 無負荷時の電圧 [V]
     std::string idn_;
     std::string lastError_;
 };
