@@ -77,12 +77,13 @@ struct CliArgs {
     std::string gl7000Channel;       // --gl7000-channel CH2-3
     std::string gl7000Range;         // --gl7000-range 1V
     std::string gl7000Sample;        // --gl7000-sample 10MS
+    // --target SPEC (複数指定可)。"rb:<名前|ID>" / "sk:<スケルトン名|ID>:<ボーン名|ID>"
+    std::vector<std::string> targets;
+    // 旧形式 (--track/--id/--bone)。1ターゲットに変換して targets に追加する
     bool        trackSet = false;    // --track skeleton|rigidbody
     int         track = 0;
-    bool        idSet = false;       // --id N (rigidBodyId / skeletonId 共通)
-    int         id = 1;
-    bool        boneSet = false;     // --bone N (skeleton のボーン index)
-    int         bone = 0;
+    int         id = 1;              // --id N (rigidBodyId / skeletonId 共通)
+    int         bone = 0;            // --bone N (skeleton のボーン配列 index)
     std::string record;              // --record path.csv
     bool        recordHzSet = false; // --record-hz N
     double      recordHz = 1000.0;
@@ -110,9 +111,10 @@ static CliArgs parseArgs(int argc, char** argv) {
             val("");
             std::fprintf(stderr, "warning: --serial is no longer supported (Arduino input was removed; force input is GL7000 only)\n");
         }
+        else if (s == "--target")     a.targets.push_back(val(""));
         else if (s == "--track")      { a.trackSet = true; a.track = (val("rigidbody") == "skeleton") ? 0 : 1; }
-        else if (s == "--id")         { a.idSet = true; a.id = std::atoi(val("1").c_str()); }
-        else if (s == "--bone")       { a.boneSet = true; a.bone = std::atoi(val("0").c_str()); }
+        else if (s == "--id")         a.id = std::atoi(val("1").c_str());
+        else if (s == "--bone")       a.bone = std::atoi(val("0").c_str());
         else if (s == "--record")     a.record = val("");
         else if (s == "--record-hz")  { a.recordHzSet = true; a.recordHz = std::atof(val("1000").c_str()); }
         else if (s == "--autostart")  a.autostart = true;
@@ -120,6 +122,11 @@ static CliArgs parseArgs(int argc, char** argv) {
         else if (s == "--status")     a.status = val("status.json");
         else if (s == "--calib")      { a.calibSet = true; a.calib = std::atof(val("0").c_str()); }
         else if (s == "--zero-offset"){ a.zeroSet = true; a.zeroOffset = std::atof(val("0").c_str()); }
+    }
+    if (a.trackSet) {
+        a.targets.push_back(a.track == 0
+            ? "sk:" + std::to_string(a.id) + ":@" + std::to_string(a.bone)
+            : "rb:" + std::to_string(a.id));
     }
     return a;
 }
@@ -173,10 +180,11 @@ int main(int argc, char** argv) {
     char   gl7000Channel[16]  = "CH2-3";  // 床反力計の実配線 (Analog Unit2 CH3)
     char   gl7000Range[16]    = "1V";
     char   gl7000SampInt[16]  = "10MS";
-    int    trackMode     = 0;       // 0=Skeleton, 1=RigidBody
-    int    skeletonId    = 1;
-    int    boneIndex     = 0;
-    int    rigidBodyId   = 1;
+    // NatNet 追跡ターゲット。CLI 指定分はアセット構成の取得後に解決する
+    std::vector<std::string> pendingTargetSpecs = cli.targets;
+    std::string targetMsg;
+    int    selAsset = 0;    // 追加用コンボ: アセット
+    int    selBone  = 0;    // 追加用コンボ: ボーン
     char   csvPath[512]  = "squat_record.csv";
     char   loadPath[512] = "squat_record.csv";
     double windowSec     = 10.0;   // 時系列表示の時間窓
@@ -193,9 +201,6 @@ int main(int argc, char** argv) {
     if (!cli.gl7000Channel.empty()) std::snprintf(gl7000Channel, sizeof(gl7000Channel), "%s", cli.gl7000Channel.c_str());
     if (!cli.gl7000Range.empty())   std::snprintf(gl7000Range,   sizeof(gl7000Range),   "%s", cli.gl7000Range.c_str());
     if (!cli.gl7000Sample.empty())  std::snprintf(gl7000SampInt, sizeof(gl7000SampInt), "%s", cli.gl7000Sample.c_str());
-    if (cli.trackSet)        trackMode = cli.track;
-    if (cli.idSet)          { rigidBodyId = cli.id; skeletonId = cli.id; }
-    if (cli.boneSet)         boneIndex = cli.bone;
     if (!cli.record.empty()) std::snprintf(csvPath, sizeof(csvPath), "%s", cli.record.c_str());
     if (cli.recordHzSet)     recordHz = cli.recordHz;
     if (cli.calibSet)        forceVoltToNewton = cli.calib;
@@ -244,16 +249,30 @@ int main(int argc, char** argv) {
         // ---- ヘッドレス自動運転(--autostart) ----
         // GL7000/NatNet 接続 → 両方つながったら記録開始 → --duration 経過で
         // 記録停止しウィンドウを閉じる、という一連の流れをボタン操作なしで行う。
-        // trackMode/skeletonId/boneIndex/rigidBodyId は下の Live UI ブロックで
-        // 毎フレーム natnet.setXxxTarget() に反映されるので、ここでは
-        // start()/stop() の呼び出しだけ行えばよい。
+        // --target 指定は NatNet のアセット構成取得後に解決するので、
+        // 解決が終わる(pendingTargetSpecs が空になる)まで記録は始めない。
+
+        // ---- NatNet アセット構成の更新と、CLI 指定ターゲットの解決 ----
+        if (natnet.connected() && natnet.assetsChanged()) natnet.refreshAssets();
+        if (!pendingTargetSpecs.empty() && natnet.connected() && natnet.hasAssets()) {
+            for (const std::string& spec : pendingTargetSpecs) {
+                std::string err;
+                if (!natnet.addTargetBySpec(spec, &err)) {
+                    std::fprintf(stderr, "target error: %s\n", err.c_str());
+                    targetMsg = err;
+                }
+            }
+            pendingTargetSpecs.clear();
+        }
+
         if (cli.autostart && mode == Mode::Live) {
             if (!autoConnectIssued) {
                 if (!gl7000.connected()) gl7000.start(gl7000Channel, gl7000Range, gl7000SampInt);
                 if (!natnet.connected()) natnet.start();
                 autoConnectIssued = true;
             }
-            if (!autoRecordStarted && gl7000.connected() && natnet.connected() && !recorder.recording()) {
+            if (!autoRecordStarted && gl7000.connected() && natnet.connected() &&
+                pendingTargetSpecs.empty() && !recorder.recording()) {
                 recorder.start(csvPath, recordHz);
                 autoRecordStarted = true;
                 autoRecordStartAt = NowSeconds();
@@ -278,6 +297,15 @@ int main(int argc, char** argv) {
                     sf << "{\n";
                     sf << "  \"gl7000_connected\": " << (gl7000.connected() ? "true" : "false") << ",\n";
                     sf << "  \"natnet_connected\": " << (natnet.connected() ? "true" : "false") << ",\n";
+                    sf << "  \"natnet_skeleton_local_warning\": " << (natnet.skeletonLooksLocal() ? "true" : "false") << ",\n";
+                    sf << "  \"natnet_targets\": [";
+                    {
+                        auto tg = natnet.targets();
+                        for (size_t i = 0; i < tg.size(); ++i)
+                            sf << (i ? ", " : "") << "\"" << tg[i].label << "\"";
+                    }
+                    sf << "],\n";
+                    sf << "  \"pending_targets\": " << pendingTargetSpecs.size() << ",\n";
                     sf << "  \"recording\": " << (recorder.recording() ? "true" : "false") << ",\n";
                     sf << "  \"rows_written\": " << recorder.rowsWritten() << ",\n";
                     sf << "  \"force_calib_n_per_v\": " << forceVoltToNewton << ",\n";
@@ -382,45 +410,83 @@ int main(int argc, char** argv) {
             gl7000.setForceCalibration(forceVoltToNewton);
             gl7000.setZeroOffset(forceZeroV);
 
-            // --- NatNet 追跡モード切替 ---
-            ImGui::Text("Track:");
+            // --- NatNet 接続 ---
+            ImGui::Text("Mocap (NatNet):");
             ImGui::SameLine();
-            if (ImGui::RadioButton("Skeleton", trackMode == 0)) trackMode = 0;
-            ImGui::SameLine();
-            if (ImGui::RadioButton("Rigid Body", trackMode == 1)) trackMode = 1;
-
-            if (trackMode == 0) {
-                // Skeleton モード
-                ImGui::SetNextItemWidth(120);
-                ImGui::InputInt("Skeleton ID", &skeletonId);
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(120);
-                ImGui::InputInt("Bone Index", &boneIndex);
-                natnet.setSkeletonTarget(skeletonId, boneIndex);
-            } else {
-                // Rigid Body モード
-                ImGui::SetNextItemWidth(120);
-                ImGui::InputInt("Rigid Body ID", &rigidBodyId);
-                natnet.setRigidBodyTarget(rigidBodyId);
-            }
-
-            // ボタンは次の行に (横並びで押し出されないように)
             if (!natnet.connected()) {
                 if (ImGui::Button("Connect NatNet")) natnet.start();
             } else {
                 if (ImGui::Button("Disconnect NatNet")) natnet.stop();
+                ImGui::SameLine();
+                if (ImGui::Button("Refresh assets")) natnet.refreshAssets();
             }
             ImGui::SameLine();
             ImGui::TextColored(natnet.connected() ? ImVec4(0,1,0,1) : ImVec4(1,0.4f,0.4f,1),
                                natnet.connected() ? "NatNet: OK" : "NatNet: --");
-
-            // ボーン / RigidBody 構成情報
-            std::string info = natnet.lastInfo();
-            if (!info.empty()) {
-                if (ImGui::CollapsingHeader("Motive assets layout")) {
-                    ImGui::TextUnformatted(info.c_str());
-                }
+            if (natnet.skeletonLooksLocal()) {
+                ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.0f, 1.0f),
+                    "警告: スケルトンが Local 座標で配信されているようです。"
+                    "Motive の Streaming 設定で Skeleton Coordinates を Global にしてください。");
             }
+
+            // --- 追跡ターゲット (複数可) ---
+            // 記録中はチャンネル構成(CSV の列)が変わらないよう編集を禁止する
+            const bool recLocked = recorder.recording();
+            std::vector<NatNetSource::Target> tg = natnet.targets();
+            ImGui::Text("Targets:");
+            if (tg.empty()) { ImGui::SameLine(); ImGui::TextDisabled("(none)"); }
+            ImGui::BeginDisabled(recLocked);
+            for (int i = 0; i < (int)tg.size(); ++i) {
+                ImGui::SameLine();
+                ImGui::PushID(i);
+                if (ImGui::SmallButton((tg[i].label + "  x").c_str())) natnet.removeTarget(i);
+                ImGui::PopID();
+            }
+
+            std::vector<NatNetSource::AssetInfo> assets = natnet.assets();
+            if (assets.empty()) {
+                ImGui::TextDisabled(natnet.connected()
+                    ? "アセット構成を取得できていません (Refresh assets を押してください)"
+                    : "NatNet 接続後にスケルトン / 剛体を選んで追加できます");
+            } else {
+                if (selAsset >= (int)assets.size()) selAsset = 0;
+                auto assetLabel = [](const NatNetSource::AssetInfo& a) {
+                    return std::string(a.isSkeleton ? "Skeleton: " : "Rigid Body: ") + a.name +
+                           " (ID " + std::to_string(a.id) + ")";
+                };
+                ImGui::SetNextItemWidth(260);
+                if (ImGui::BeginCombo("##asset", assetLabel(assets[selAsset]).c_str())) {
+                    for (int i = 0; i < (int)assets.size(); ++i)
+                        if (ImGui::Selectable(assetLabel(assets[i]).c_str(), i == selAsset)) {
+                            selAsset = i; selBone = 0;
+                        }
+                    ImGui::EndCombo();
+                }
+                const NatNetSource::AssetInfo& a = assets[selAsset];
+                if (a.isSkeleton && !a.bones.empty()) {
+                    if (selBone >= (int)a.bones.size()) selBone = 0;
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(200);
+                    if (ImGui::BeginCombo("##bone", a.bones[selBone].name.c_str())) {
+                        for (int i = 0; i < (int)a.bones.size(); ++i)
+                            if (ImGui::Selectable((a.bones[i].name + "##" + std::to_string(i)).c_str(), i == selBone))
+                                selBone = i;
+                        ImGui::EndCombo();
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Add target")) {
+                    bool ok = a.isSkeleton
+                        ? (!a.bones.empty() && natnet.addSkeletonTarget(a.id, a.bones[selBone].id))
+                        : natnet.addRigidBodyTarget(a.id);
+                    targetMsg = ok ? "" : "追加済み、またはボーンがありません";
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("胸骨圧迫なら手首(Hand)・肘(ForeArm)・肩(UArm/Shoulder)・腰(Hip) などを追加");
+            }
+            ImGui::EndDisabled();
+            if (recLocked) { ImGui::SameLine(); ImGui::TextDisabled("(記録中は変更不可)"); }
+            if (!targetMsg.empty()) ImGui::TextColored(ImVec4(1,0.4f,0.4f,1), "%s", targetMsg.c_str());
         }
 
         // ====== CPR メトロノーム ======
