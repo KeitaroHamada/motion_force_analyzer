@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <string>
+#include <map>
 #include <vector>
 #include <algorithm>
 #include <fstream>
@@ -220,6 +221,15 @@ int main(int argc, char** argv) {
     bool   fixedYRange = true;
     double plotYMin = -1.0;
     double plotYMax = 3.0;
+
+    // 時系列プロットのチャンネル表示 ON/OFF。チャンネル名で保持するので
+    // Live/Replay を切り替えても同名チャンネルの設定は引き継がれる。未登録は表示。
+    std::map<std::string, bool> channelVisible;
+    auto isVisible = [&](const std::string& name) -> bool& {
+        auto it = channelVisible.find(name);
+        if (it == channelVisible.end()) it = channelVisible.emplace(name, true).first;
+        return it->second;
+    };
 
     // スナップショット用バッファ (再利用してアロケーション回避)
     std::vector<double> tA, vA, tB, vB;
@@ -540,6 +550,29 @@ int main(int argc, char** argv) {
         ImGui::SetNextItemWidth(100);
         ImGui::InputDouble("Y max", &plotYMax, 0.0, 0.0, "%.2f");
 
+        // ---- 時系列に表示するチャンネル ----
+        {
+            int nShow = (mode == Mode::Live) ? bus.channelCount()
+                                             : (player.loaded() ? player.channelCount() : 0);
+            auto nameAt = [&](int c) {
+                return (mode == Mode::Live) ? bus.channelName(c) : player.channelName(c);
+            };
+            ImGui::Text("Show:");
+            for (int c = 0; c < nShow; ++c) {
+                std::string name = nameAt(c);
+                ImGui::SameLine();
+                ImGui::Checkbox(name.c_str(), &isVisible(name));
+            }
+            if (nShow > 0) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("All"))
+                    for (int c = 0; c < nShow; ++c) isVisible(nameAt(c)) = true;
+                ImGui::SameLine();
+                if (ImGui::SmallButton("None"))
+                    for (int c = 0; c < nShow; ++c) isVisible(nameAt(c)) = false;
+            }
+        }
+
         // ====== メイングラフ領域 ======
         ImGui::SeparatorText("Plots");
         // 左右2分割: 時系列 と XY
@@ -560,7 +593,7 @@ int main(int argc, char** argv) {
                 int nCh = bus.channelCount();
                 for (int c = 0; c < nCh; ++c) {
                     const Channel* ch = bus.channel(c);
-                    if (!ch) continue;
+                    if (!ch || !isVisible(bus.channelName(c))) continue;  // 非表示ならコピーもしない
                     ch->snapshot(tA, vA, since);
                     if (!tA.empty())
                         ImPlot::PlotLine(bus.channelName(c).c_str(),
@@ -568,6 +601,7 @@ int main(int argc, char** argv) {
                 }
             } else if (player.loaded()) {
                 for (int c = 0; c < player.channelCount(); ++c) {
+                    if (!isVisible(player.channelName(c))) continue;
                     player.slice(c, playPos, tA, vA);
                     if (!tA.empty())
                         ImPlot::PlotLine(player.channelName(c).c_str(),
