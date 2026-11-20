@@ -45,6 +45,12 @@ public:
     // 最新値(統計・数値表示用)
     bool latest(Sample& out) const;
 
+    // これまでに push された総サンプル数(通し番号)。記録の読み出し位置に使う
+    uint64_t seq() const;
+    // cursor 以降に push されたサンプルを out に追記し、cursor を最新に進める。
+    // リングバッファから既に上書きされた分は飛ばす(戻り値: 飛ばした点数)。
+    uint64_t readSince(uint64_t& cursor, std::vector<Sample>& out) const;
+
 private:
     std::string           name_;
     size_t                capacity_;
@@ -52,6 +58,7 @@ private:
     std::vector<Sample>   buf_;      // リングバッファ
     size_t                head_ = 0; // 次に書く位置
     size_t                count_ = 0;
+    uint64_t              seq_ = 0;  // 総 push 数
 };
 
 // 複数チャンネルをまとめる

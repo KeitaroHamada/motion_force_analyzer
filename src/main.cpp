@@ -86,8 +86,6 @@ struct CliArgs {
     int         id = 1;              // --id N (rigidBodyId / skeletonId 共通)
     int         bone = 0;            // --bone N (skeleton のボーン配列 index)
     std::string record;              // --record path.csv
-    bool        recordHzSet = false; // --record-hz N
-    double      recordHz = 1000.0;
     bool        autostart = false;   // --autostart
     bool        durationSet = false; // --duration SEC (指定時に自動停止・自動終了)
     double      duration = 60.0;
@@ -121,7 +119,10 @@ static CliArgs parseArgs(int argc, char** argv) {
         else if (s == "--id")         a.id = std::atoi(val("1").c_str());
         else if (s == "--bone")       a.bone = std::atoi(val("0").c_str());
         else if (s == "--record")     a.record = val("");
-        else if (s == "--record-hz")  { a.recordHzSet = true; a.recordHz = std::atof(val("1000").c_str()); }
+        else if (s == "--record-hz") {
+            val("");
+            std::fprintf(stderr, "warning: --record-hz is ignored (every sample is now recorded)\n");
+        }
         else if (s == "--autostart")  a.autostart = true;
         else if (s == "--duration")   { a.durationSet = true; a.duration = std::atof(val("60").c_str()); }
         else if (s == "--status")     a.status = val("status.json");
@@ -197,7 +198,6 @@ int main(int argc, char** argv) {
     char   csvPath[512]  = "squat_record.csv";
     char   loadPath[512] = "squat_record.csv";
     double windowSec     = 10.0;   // 時系列表示の時間窓
-    double recordHz      = 200.0;
     bool   paused        = false;
 
     // 力の校正: Force.N = (Force.V - forceZeroV) * forceVoltToNewton
@@ -220,7 +220,6 @@ int main(int argc, char** argv) {
     if (!cli.gl7000Sample.empty())  std::snprintf(gl7000SampInt, sizeof(gl7000SampInt), "%s", cli.gl7000Sample.c_str());
     if (cli.gl7000Mode == "poll")   gl7000Mode = 1;
     if (!cli.record.empty()) std::snprintf(csvPath, sizeof(csvPath), "%s", cli.record.c_str());
-    if (cli.recordHzSet)     recordHz = cli.recordHz;
     if (cli.calibSet)        forceVoltToNewton = cli.calib;
     if (cli.zeroSet)         forceZeroV = cli.zeroOffset;
     // 接続直後のサンプルから反映されるよう、ループ前にも一度設定しておく
@@ -261,6 +260,26 @@ int main(int argc, char** argv) {
     // スナップショット用バッファ (再利用してアロケーション回避)
     std::vector<double> tA, vA, tB, vB;
 
+    // CSV 先頭に書くメタデータ(後から同期条件・校正条件を確認できるように)
+    auto recordMetadata = [&]() {
+        std::string m;
+        auto kv = [&](const std::string& k, const std::string& v) { m += k + "=" + v + "\n"; };
+        kv("mc_exposure_time", mcUseExposureTime ? "1" : "0");
+        kv("mc_delay_ms", std::to_string(mcDelayMs));
+        kv("natnet_latency_ms", std::to_string(natnet.latencySeconds() * 1e3));
+        kv("force_delay_ms", std::to_string(forceDelayMs));
+        kv("gl7000_mode", gl7000.activeMode() == GL7000Source::Mode::Fifo ? "fifo" : "poll");
+        kv("gl7000_channel", gl7000Channel);
+        kv("gl7000_range", gl7000Range);
+        kv("gl7000_sample", gl7000SampInt);
+        kv("force_calib_n_per_v", std::to_string(forceVoltToNewton));
+        kv("force_zero_offset_v", std::to_string(forceZeroV));
+        std::string tl;
+        for (const auto& t : natnet.targets()) tl += (tl.empty() ? "" : ";") + t.label;
+        kv("natnet_targets", tl);
+        return m;
+    };
+
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
 
@@ -291,7 +310,7 @@ int main(int argc, char** argv) {
             }
             if (!autoRecordStarted && gl7000.connected() && natnet.connected() &&
                 pendingTargetSpecs.empty() && !recorder.recording()) {
-                recorder.start(csvPath, recordHz);
+                recorder.start(csvPath, recordMetadata());
                 autoRecordStarted = true;
                 autoRecordStartAt = NowSeconds();
             }
@@ -333,6 +352,7 @@ int main(int argc, char** argv) {
                     sf << "  \"force_delay_ms\": " << forceDelayMs << ",\n";
                     sf << "  \"recording\": " << (recorder.recording() ? "true" : "false") << ",\n";
                     sf << "  \"rows_written\": " << recorder.rowsWritten() << ",\n";
+                    sf << "  \"samples_lost\": " << recorder.samplesLost() << ",\n";
                     sf << "  \"force_calib_n_per_v\": " << forceVoltToNewton << ",\n";
                     sf << "  \"force_zero_offset_v\": " << forceZeroV << ",\n";
                     sf << "  \"channels\": {\n";
@@ -618,13 +638,16 @@ int main(int argc, char** argv) {
         ImGui::SeparatorText("Recording");
         if (mode == Mode::Live) {
             ImGui::InputText("CSV Path", csvPath, sizeof(csvPath));
-            ImGui::InputDouble("Record Hz", &recordHz, 10.0, 100.0, "%.0f");
             if (!recorder.recording()) {
-                if (ImGui::Button("● Start Rec")) recorder.start(csvPath, recordHz);
+                if (ImGui::Button("● Start Rec")) recorder.start(csvPath, recordMetadata());
             } else {
                 if (ImGui::Button("■ Stop Rec")) recorder.stop();
                 ImGui::SameLine();
                 ImGui::TextColored(ImVec4(1,0.3f,0.3f,1), "REC %zu rows", recorder.rowsWritten());
+                if (recorder.samplesLost() > 0) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(1,0.4f,0.4f,1), "(lost %zu samples)", recorder.samplesLost());
+                }
             }
             ImGui::SameLine();
             ImGui::Checkbox("Pause view", &paused);
@@ -645,6 +668,14 @@ int main(int argc, char** argv) {
             if (player.loaded()) {
                 ImGui::Text("Duration: %.2f s, rows: %zu",
                             player.duration(), player.rowCount());
+                if (!player.metadata().empty()) {
+                    ImGui::SameLine();
+                    if (ImGui::TreeNode("Recording conditions")) {
+                        for (const auto& kv : player.metadata())
+                            ImGui::TextDisabled("%s = %s", kv.first.c_str(), kv.second.c_str());
+                        ImGui::TreePop();
+                    }
+                }
                 if (ImGui::Button(playing ? "Pause" : "Play")) playing = !playing;
                 ImGui::SameLine();
                 if (ImGui::Button("Stop")) { playing = false; playPos = 0.0; }

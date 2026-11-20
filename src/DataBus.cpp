@@ -21,6 +21,25 @@ void Channel::push(double t, double v) {
     buf_[head_] = Sample{ t, v };
     head_ = (head_ + 1) % capacity_;
     if (count_ < capacity_) count_++;
+    seq_++;
+}
+
+uint64_t Channel::seq() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return seq_;
+}
+
+uint64_t Channel::readSince(uint64_t& cursor, std::vector<Sample>& out) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    uint64_t oldest = seq_ - count_;
+    uint64_t skipped = 0;
+    if (cursor < oldest) { skipped = oldest - cursor; cursor = oldest; }
+    for (uint64_t s = cursor; s < seq_; ++s) {
+        size_t back = (size_t)(seq_ - s);                 // 1 = 最新
+        out.push_back(buf_[(head_ + capacity_ - back) % capacity_]);
+    }
+    cursor = seq_;
+    return skipped;
 }
 
 size_t Channel::size() const {

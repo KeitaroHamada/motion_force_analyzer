@@ -85,3 +85,19 @@ if(MSVC)
     target_compile_options(MotionForceAnalyzer PRIVATE /utf-8 /W3)
     target_compile_definitions(MotionForceAnalyzer PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
 endif()
+
+# ---- ハードウェア不要の自己テスト (記録/再生/同期計算) ----
+# 実行: build/Release/MotionForceAnalyzerTests.exe  または  ctest -C Release
+enable_testing()
+add_executable(MotionForceAnalyzerTests
+    tests/selftest.cpp
+    src/DataBus.cpp
+    src/Recorder.cpp
+    src/Player.cpp
+)
+target_include_directories(MotionForceAnalyzerTests PRIVATE src)
+if(MSVC)
+    target_compile_options(MotionForceAnalyzerTests PRIVATE /utf-8 /W3)
+    target_compile_definitions(MotionForceAnalyzerTests PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+endif()
+add_test(NAME selftest COMMAND MotionForceAnalyzerTests)
