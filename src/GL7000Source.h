@@ -34,6 +34,8 @@ public:
     // voltToNewton が 0 なら Force.N は push しない。UI スレッドから書くので atomic。
     void setForceCalibration(double voltToNewton) { voltToNewton_.store(voltToNewton); }
     void setZeroOffset(double zeroOffsetV)        { zeroOffsetV_.store(zeroOffsetV); }
+    // 実測した系の残留遅延 [s]。サンプル時刻から差し引く
+    void setTimeOffset(double sec)                { timeOffset_.store(sec); }
 
     int chVolt  = -1;   // Force.V
     int chForce = -1;   // Force.N
@@ -54,6 +56,7 @@ private:
 
     std::atomic<double> voltToNewton_{0.0};  // [N/V]
     std::atomic<double> zeroOffsetV_{0.0};   // 無負荷時の電圧 [V]
+    std::atomic<double> timeOffset_{0.0};    // 残留遅延 [s]
     std::string idn_;
     std::string lastError_;
 };

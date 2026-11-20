@@ -160,7 +160,7 @@ void GL7000Source::pollLoop() {
         // 応答例: "+1.000,-0.500,2010,LLLLLLLL,LLLL,LLLL"
         // 先頭カンマ区切りの1フィールド目が対象アンプCHの電圧値[V]。
         double volt = std::atof(line.c_str());
-        double now = NowSeconds();
+        double now = NowSeconds() - timeOffset_.load();
         bus_.push(chVolt, now, volt);
         double k = voltToNewton_.load();
         if (k != 0.0)

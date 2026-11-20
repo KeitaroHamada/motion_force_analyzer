@@ -95,6 +95,9 @@ struct CliArgs {
     double      calib = 0.0;
     bool        zeroSet = false;     // --zero-offset V0 (無負荷時の電圧 [V])
     double      zeroOffset = 0.0;
+    bool        noExposureTime = false; // --no-exposure-time (MC を受信時刻で記録)
+    double      mcDelayMs = 0.0;     // --mc-delay-ms  (MC の残留遅延補正 [ms])
+    double      forceDelayMs = 0.0;  // --force-delay-ms (床反力の残留遅延補正 [ms])
 };
 
 static CliArgs parseArgs(int argc, char** argv) {
@@ -122,6 +125,9 @@ static CliArgs parseArgs(int argc, char** argv) {
         else if (s == "--status")     a.status = val("status.json");
         else if (s == "--calib")      { a.calibSet = true; a.calib = std::atof(val("0").c_str()); }
         else if (s == "--zero-offset"){ a.zeroSet = true; a.zeroOffset = std::atof(val("0").c_str()); }
+        else if (s == "--no-exposure-time") a.noExposureTime = true;
+        else if (s == "--mc-delay-ms")    a.mcDelayMs = std::atof(val("0").c_str());
+        else if (s == "--force-delay-ms") a.forceDelayMs = std::atof(val("0").c_str());
     }
     if (a.trackSet) {
         a.targets.push_back(a.track == 0
@@ -196,6 +202,14 @@ int main(int argc, char** argv) {
     double forceZeroV        = 0.0;   // 無負荷時の電圧 [V]
     double zeroAvgSec        = 0.5;   // Zero ボタンで平均を取る区間 [s]
     std::string zeroMsg;
+
+    // 時刻同期の設定
+    bool   mcUseExposureTime = !cli.noExposureTime;  // MC のサンプル時刻 = 露光中央時刻
+    double mcDelayMs         = cli.mcDelayMs;        // MC の残留遅延 [ms] (実測値を差し引く)
+    double forceDelayMs      = cli.forceDelayMs;     // 床反力の残留遅延 [ms]
+    natnet.setUseExposureTime(mcUseExposureTime);
+    natnet.setTimeOffset(mcDelayMs * 1e-3);
+    gl7000.setTimeOffset(forceDelayMs * 1e-3);
 
     // CLI 引数によるデフォルト値の上書き(ヘッドレス自動運転用)
     if (!cli.gl7000Channel.empty()) std::snprintf(gl7000Channel, sizeof(gl7000Channel), "%s", cli.gl7000Channel.c_str());
@@ -306,6 +320,10 @@ int main(int argc, char** argv) {
                     }
                     sf << "],\n";
                     sf << "  \"pending_targets\": " << pendingTargetSpecs.size() << ",\n";
+                    sf << "  \"natnet_latency_ms\": " << natnet.latencySeconds() * 1e3 << ",\n";
+                    sf << "  \"mc_exposure_time\": " << (mcUseExposureTime ? "true" : "false") << ",\n";
+                    sf << "  \"mc_delay_ms\": " << mcDelayMs << ",\n";
+                    sf << "  \"force_delay_ms\": " << forceDelayMs << ",\n";
                     sf << "  \"recording\": " << (recorder.recording() ? "true" : "false") << ",\n";
                     sf << "  \"rows_written\": " << recorder.rowsWritten() << ",\n";
                     sf << "  \"force_calib_n_per_v\": " << forceVoltToNewton << ",\n";
@@ -487,6 +505,29 @@ int main(int argc, char** argv) {
             ImGui::EndDisabled();
             if (recLocked) { ImGui::SameLine(); ImGui::TextDisabled("(記録中は変更不可)"); }
             if (!targetMsg.empty()) ImGui::TextColored(ImVec4(1,0.4f,0.4f,1), "%s", targetMsg.c_str());
+
+            // --- 時刻同期 ---
+            // 記録中に変えると同じ CSV 内で時間軸がずれるので、記録中は固定する
+            ImGui::Text("Sync:");
+            ImGui::SameLine();
+            ImGui::BeginDisabled(recLocked);
+            ImGui::Checkbox("MC: exposure time", &mcUseExposureTime);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("ON: MC のサンプル時刻をカメラ露光の中央時刻にする (受信時刻 - Motive の遅延)");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(90);
+            ImGui::InputDouble("MC delay [ms]", &mcDelayMs, 0.0, 0.0, "%.1f");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(90);
+            ImGui::InputDouble("Force delay [ms]", &forceDelayMs, 0.0, 0.0, "%.1f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("衝撃試験などで実測した残留遅延。各サンプル時刻からこの値を差し引く");
+            ImGui::EndDisabled();
+            double lat = natnet.latencySeconds();
+            if (lat >= 0.0) { ImGui::SameLine(); ImGui::TextDisabled("MC latency %.1f ms", lat * 1e3); }
+            natnet.setUseExposureTime(mcUseExposureTime);
+            natnet.setTimeOffset(mcDelayMs * 1e-3);
+            gl7000.setTimeOffset(forceDelayMs * 1e-3);
         }
 
         // ====== CPR メトロノーム ======

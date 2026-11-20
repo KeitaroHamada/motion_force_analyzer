@@ -59,6 +59,16 @@ public:
     // (ボーン位置が親からのオフセットとほぼ一致している)。手首等の位置が世界座標にならない。
     bool skeletonLooksLocal() const { return skeletonLocal_.load(); }
 
+    // ---- 時刻補正 ----
+    // true: サンプル時刻を「カメラ露光の中央時刻」にする(受信時刻 - Motive が報告する遅延)。
+    //       Motive と同一 PC なのでホストの高分解能クロックで正確に換算できる。
+    // false: 受信時刻のまま(旧挙動)。
+    void setUseExposureTime(bool on) { useExposureTime_.store(on); }
+    // 実測した系の残留遅延 [s]。サンプル時刻からさらに差し引く(衝撃試験などで求める)
+    void setTimeOffset(double sec)  { timeOffset_.store(sec); }
+    // 露光中央 → 受信までの遅延 [s] (指数移動平均)。未取得なら負
+    double latencySeconds() const   { return latencyEma_.load(); }
+
     // ---- ターゲット ----
     // 追加に成功したら true。同じ対象が登録済みなら false。
     bool addSkeletonTarget(int skeletonId, int boneId);
@@ -86,6 +96,10 @@ private:
     std::atomic<bool>      assetsChanged_{false};
     std::atomic<bool>      checkLocal_{false};
     std::atomic<bool>      skeletonLocal_{false};
+
+    std::atomic<bool>      useExposureTime_{true};
+    std::atomic<double>    timeOffset_{0.0};
+    std::atomic<double>    latencyEma_{-1.0};
 
     mutable std::mutex     targetsMtx_;
     std::vector<Target>    targets_;

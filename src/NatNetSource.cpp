@@ -61,6 +61,7 @@ bool NatNetSource::start(const std::string& serverAddr, const std::string& local
         return false;
     }
     connected_.store(true);
+    latencyEma_.store(-1.0);
     refreshAssets();
     return true;
 }
@@ -251,6 +252,21 @@ void NatNetSource::onFrame(sFrameOfMocapData* data) {
     if (!data) return;
     double now = NowSeconds();
 
+    // ---- サンプル時刻 = カメラ露光の中央時刻 ----
+    // CameraMidExposureTimestamp はホスト(Motive PC)の QPC tick。Motive と本アプリは同一 PC
+    // なので SecondsSinceHostTimestamp() で「露光から今まで何秒経ったか」が正確に分かる。
+    // 受信時刻からそれを引けば、ネットワーク/処理遅延を除いた計測時刻になる。
+    double tSample = now;
+    if (client_ && data->CameraMidExposureTimestamp != 0) {
+        double lat = client_->SecondsSinceHostTimestamp(data->CameraMidExposureTimestamp);
+        if (lat >= 0.0 && lat < 0.5) {   // 異常値(別PC/未対応 Motive 等)は無視
+            double prev = latencyEma_.load();
+            latencyEma_.store(prev < 0.0 ? lat : prev * 0.95 + lat * 0.05);
+            if (useExposureTime_.load()) tSample = now - lat;
+        }
+    }
+    tSample -= timeOffset_.load();
+
     // params bit1: Motive 側のモデル構成が変わった → UI スレッドで再取得してもらう
     if (data->params & 0x02) assetsChanged_.store(true);
 
@@ -296,8 +312,8 @@ void NatNetSource::onFrame(sFrameOfMocapData* data) {
                 if (data->RigidBodies[i].ID == t.assetId) { found = &data->RigidBodies[i]; break; }
         }
         if (!found || !(found->params & 0x01)) continue;   // 見つからない / トラッキングロスト
-        bus_.push(t.chX, now, found->x);
-        bus_.push(t.chY, now, found->y);
-        bus_.push(t.chZ, now, found->z);
+        bus_.push(t.chX, tSample, found->x);
+        bus_.push(t.chY, tSample, found->y);
+        bus_.push(t.chZ, tSample, found->z);
     }
 }
