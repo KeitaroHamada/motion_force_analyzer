@@ -32,6 +32,7 @@
 #include "Recorder.h"
 #include "Player.h"
 #include "Metronome.h"
+#include "Sync.h"
 
 // ---- 統計ユーティリティ ----
 struct Stats {
@@ -242,6 +243,9 @@ int main(int argc, char** argv) {
 
     // XY 用チャンネル選択
     int xyChX = -1, xyChY = -1;
+    double xySyncHz = 100.0;   // X-Y / 相関を計算する共通時刻グリッドの周波数
+    double xyMaxGap = 0.1;     // 補間でまたいでよい最大のサンプル間隔 [s]
+    std::vector<double> xyT, xs, ys;
 
     // 時系列プロットのY軸レンジ (GL7000等、電圧チャンネルの振れ幅に合わせて固定したい場合用)
     bool   fixedYRange = true;
@@ -681,7 +685,9 @@ int main(int argc, char** argv) {
                 if (ImGui::Button("Stop")) { playing = false; playPos = 0.0; }
                 ImGui::SameLine();
                 ImGui::SetNextItemWidth(200);
-                ImGui::SliderFloat("Speed", (float*)&playSpeed, 0.1f, 4.0f, "%.1fx");
+                // playSpeed は double なので SliderScalar で扱う(float* キャストは値を壊す)
+                const double speedMin = 0.1, speedMax = 4.0;
+                ImGui::SliderScalar("Speed", ImGuiDataType_Double, &playSpeed, &speedMin, &speedMax, "%.1fx");
                 ImGui::SetNextItemWidth(-1);
                 float pp = (float)playPos;
                 if (ImGui::SliderFloat("Seek", &pp, 0.0f, (float)player.duration(), "%.2f s"))
@@ -770,7 +776,6 @@ int main(int argc, char** argv) {
         ImGui::BeginChild("xy", ImVec2(0, 0), true);
 
         // チャンネル選択(Replay時)
-        auto chNameLive = [&](int c)->std::string { return bus.channelName(c); };
         int chCount = (mode == Mode::Live) ? bus.channelCount() : player.channelCount();
         auto chName = [&](int c)->std::string {
             return (mode == Mode::Live) ? bus.channelName(c) : player.channelName(c);
@@ -807,14 +812,20 @@ int main(int argc, char** argv) {
             player.slice(xyChY, playPos, tB, vB);
         }
 
-        // 2チャンネルはサンプル時刻が別々なので、短い方に合わせて素朴にペアリング
-        // (時刻同期を厳密にするには補間が必要。まずは点数を揃えるだけ)
-        size_t np = std::min(vA.size(), vB.size());
-        std::vector<double> xs, ys;
-        if (np > 0) {
-            xs.assign(vA.end() - np, vA.end());
-            ys.assign(vB.end() - np, vB.end());
-        }
+        // 2チャンネルはサンプル時刻が別々なので、両者が重なる区間に共通の時刻グリッド
+        // (xySyncHz) を張り、それぞれを線形補間した値の組で X-Y / 統計を計算する。
+        // xyMaxGap より長い欠損(トラッキングロスト等)はまたがない。
+        ImGui::SetNextItemWidth(90);
+        ImGui::InputDouble("Sync Hz", &xySyncHz, 0.0, 0.0, "%.0f");
+        if (xySyncHz < 1.0) xySyncHz = 1.0;
+        if (xySyncHz > 2000.0) xySyncHz = 2000.0;
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(90);
+        ImGui::InputDouble("Max gap [s]", &xyMaxGap, 0.0, 0.0, "%.3f");
+        if (xyMaxGap < 0.001) xyMaxGap = 0.001;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("これより長くサンプルが途切れた区間は補間しない");
+        size_t np = resampleCommon(tA, vA, tB, vB, xySyncHz, xyMaxGap, xyT, xs, ys);
 
         if (ImPlot::BeginPlot("X-Y", ImVec2(-1, 260))) {
             ImPlot::SetupAxes(chCount>0?chName(xyChX).c_str():"X",
@@ -839,7 +850,7 @@ int main(int argc, char** argv) {
                         chName(xyChX).c_str(), sx.mean, sx.stdev, sx.mn, sx.mx);
             ImGui::Text("%s:  mean %.3f  sd %.3f  min %.3f  max %.3f",
                         chName(xyChY).c_str(), sy.mean, sy.stdev, sy.mn, sy.mx);
-            ImGui::Text("correlation r = %.4f  (n=%zu)", r, np);
+            ImGui::Text("correlation r = %.4f  (n=%zu @ %.0f Hz common grid)", r, np, xySyncHz);
         }
 
         // ---- 現在値の数値表示 ----

@@ -14,6 +14,7 @@
 #include "DataBus.h"
 #include "Recorder.h"
 #include "Player.h"
+#include "Sync.h"
 
 static int g_fail = 0;
 #define CHECK(cond) do { if (!(cond)) { std::printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); ++g_fail; } } while (0)
@@ -108,10 +109,41 @@ static void testPlayerV1() {
     std::remove(path.c_str());
 }
 
+static void testResample() {
+    std::printf("[resampleCommon]\n");
+    // A: 240Hz で x = t、B: 100Hz で y = 2t+1 (位相もずらす)。線形なので補間は厳密
+    std::vector<double> tA, vA, tB, vB, T, A, B;
+    for (int i = 0; i <= 240; ++i) { double t = 0.0013 + i / 240.0; tA.push_back(t); vA.push_back(t); }
+    for (int i = 0; i <= 100; ++i) { double t = 0.0057 + i * 0.01;  tB.push_back(t); vB.push_back(2 * t + 1); }
+    size_t n = resampleCommon(tA, vA, tB, vB, 100.0, 0.1, T, A, B);
+    CHECK(n >= 99 && n <= 101);
+    bool exact = true, inRange = true;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::fabs(A[i] - T[i]) > 1e-9 || std::fabs(B[i] - (2 * T[i] + 1)) > 1e-9) exact = false;
+        if (T[i] < 0.0057 || T[i] > 1.0013) inRange = false;
+    }
+    CHECK(exact);
+    CHECK(inRange);
+
+    // 欠損(0.3s のトラッキングロスト)はまたがない
+    std::vector<double> tC, vC;
+    for (int i = 0; i <= 240; ++i) {
+        double t = i / 240.0;
+        if (t > 0.4 && t < 0.7) continue;
+        tC.push_back(t); vC.push_back(t);
+    }
+    n = resampleCommon(tC, vC, tB, vB, 100.0, 0.1, T, A, B);
+    bool noGap = true;
+    for (double t : T) if (t > 0.401 && t < 0.699) noGap = false;
+    CHECK(noGap);
+    CHECK(n > 50);
+}
+
 int main() {
     testReadSince();
     testRecordRoundTrip();
     testPlayerV1();
+    testResample();
     std::printf(g_fail ? "%d FAILED\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }
