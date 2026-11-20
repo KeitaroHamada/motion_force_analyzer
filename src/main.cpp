@@ -77,6 +77,7 @@ struct CliArgs {
     std::string gl7000Channel;       // --gl7000-channel CH2-3
     std::string gl7000Range;         // --gl7000-range 1V
     std::string gl7000Sample;        // --gl7000-sample 10MS
+    std::string gl7000Mode;          // --gl7000-mode fifo|poll
     // --target SPEC (複数指定可)。"rb:<名前|ID>" / "sk:<スケルトン名|ID>:<ボーン名|ID>"
     std::vector<std::string> targets;
     // 旧形式 (--track/--id/--bone)。1ターゲットに変換して targets に追加する
@@ -110,6 +111,7 @@ static CliArgs parseArgs(int argc, char** argv) {
         if      (s == "--gl7000-channel") a.gl7000Channel = val("");
         else if (s == "--gl7000-range")   a.gl7000Range = val("");
         else if (s == "--gl7000-sample")  a.gl7000Sample = val("");
+        else if (s == "--gl7000-mode")    a.gl7000Mode = val("fifo");
         else if (s == "--serial") {
             val("");
             std::fprintf(stderr, "warning: --serial is no longer supported (Arduino input was removed; force input is GL7000 only)\n");
@@ -186,6 +188,7 @@ int main(int argc, char** argv) {
     char   gl7000Channel[16]  = "CH2-3";  // 床反力計の実配線 (Analog Unit2 CH3)
     char   gl7000Range[16]    = "1V";
     char   gl7000SampInt[16]  = "10MS";
+    int    gl7000Mode = 0;              // 0=FIFO (推奨), 1=Poll (ONECSV)
     // NatNet 追跡ターゲット。CLI 指定分はアセット構成の取得後に解決する
     std::vector<std::string> pendingTargetSpecs = cli.targets;
     std::string targetMsg;
@@ -215,6 +218,7 @@ int main(int argc, char** argv) {
     if (!cli.gl7000Channel.empty()) std::snprintf(gl7000Channel, sizeof(gl7000Channel), "%s", cli.gl7000Channel.c_str());
     if (!cli.gl7000Range.empty())   std::snprintf(gl7000Range,   sizeof(gl7000Range),   "%s", cli.gl7000Range.c_str());
     if (!cli.gl7000Sample.empty())  std::snprintf(gl7000SampInt, sizeof(gl7000SampInt), "%s", cli.gl7000Sample.c_str());
+    if (cli.gl7000Mode == "poll")   gl7000Mode = 1;
     if (!cli.record.empty()) std::snprintf(csvPath, sizeof(csvPath), "%s", cli.record.c_str());
     if (cli.recordHzSet)     recordHz = cli.recordHz;
     if (cli.calibSet)        forceVoltToNewton = cli.calib;
@@ -281,7 +285,7 @@ int main(int argc, char** argv) {
 
         if (cli.autostart && mode == Mode::Live) {
             if (!autoConnectIssued) {
-                if (!gl7000.connected()) gl7000.start(gl7000Channel, gl7000Range, gl7000SampInt);
+                if (!gl7000.connected()) gl7000.start(gl7000Channel, gl7000Range, gl7000SampInt, (GL7000Source::Mode)gl7000Mode);
                 if (!natnet.connected()) natnet.start();
                 autoConnectIssued = true;
             }
@@ -310,6 +314,9 @@ int main(int argc, char** argv) {
                 if (sf) {
                     sf << "{\n";
                     sf << "  \"gl7000_connected\": " << (gl7000.connected() ? "true" : "false") << ",\n";
+                    sf << "  \"gl7000_mode\": \"" << (gl7000.activeMode() == GL7000Source::Mode::Fifo ? "fifo" : "poll") << "\",\n";
+                    sf << "  \"gl7000_timing_uncertainty_ms\": " << gl7000.timingUncertainty() * 1e3 << ",\n";
+                    sf << "  \"gl7000_overflows\": " << gl7000.overflowCount() << ",\n";
                     sf << "  \"natnet_connected\": " << (natnet.connected() ? "true" : "false") << ",\n";
                     sf << "  \"natnet_skeleton_local_warning\": " << (natnet.skeletonLooksLocal() ? "true" : "false") << ",\n";
                     sf << "  \"natnet_targets\": [";
@@ -376,20 +383,41 @@ int main(int argc, char** argv) {
                 ImGui::SetNextItemWidth(90);
                 ImGui::InputText("Sample", gl7000SampInt, sizeof(gl7000SampInt));
                 ImGui::SameLine();
+                ImGui::BeginDisabled(gl7000.connected());
+                ImGui::SetNextItemWidth(90);
+                ImGui::Combo("Mode", &gl7000Mode, "FIFO\0Poll\0");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("FIFO: 本体バッファから全サンプルを番号付きで取得(推奨、時刻が正確)\n"
+                                      "Poll: 最新値を1点ずつ問い合わせ(旧方式、取りこぼし/重複あり)");
+                ImGui::EndDisabled();
+                ImGui::SameLine();
                 if (!gl7000.connected()) {
                     if (ImGui::Button("Connect GL7000"))
-                        gl7000.start(gl7000Channel, gl7000Range, gl7000SampInt);
+                        gl7000.start(gl7000Channel, gl7000Range, gl7000SampInt,
+                                     (GL7000Source::Mode)gl7000Mode);
                 } else {
                     if (ImGui::Button("Disconnect GL7000")) gl7000.stop();
                 }
                 ImGui::SameLine();
                 ImGui::TextColored(gl7000.connected() ? ImVec4(0,1,0,1) : ImVec4(1,0.4f,0.4f,1),
                                    gl7000.connected() ? "GL7000: OK" : "GL7000: --");
-                if (gl7000.connected() && !gl7000.idn().empty()) {
-                    ImGui::TextDisabled("IDN: %s", gl7000.idn().c_str());
-                } else if (!gl7000.lastError().empty()) {
-                    ImGui::TextColored(ImVec4(1,0.4f,0.4f,1), "%s", gl7000.lastError().c_str());
+                if (gl7000.connected()) {
+                    bool fifo = gl7000.activeMode() == GL7000Source::Mode::Fifo;
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("[%s]", fifo ? "FIFO" : "Poll");
+                    double w = gl7000.timingUncertainty();
+                    if (fifo && w >= 0.0) {
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("timing ±%.2f ms", w * 0.5e3);
+                    }
+                    if (gl7000.overflowCount() > 0) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(1,0.4f,0.4f,1), "overflow x%d", gl7000.overflowCount());
+                    }
+                    if (!gl7000.idn().empty()) ImGui::TextDisabled("IDN: %s", gl7000.idn().c_str());
                 }
+                std::string gErr = gl7000.lastError();
+                if (!gErr.empty()) ImGui::TextColored(ImVec4(1,0.4f,0.4f,1), "%s", gErr.c_str());
             }
 
             // --- 力の校正 (V → N) とゼロ点オフセット ---

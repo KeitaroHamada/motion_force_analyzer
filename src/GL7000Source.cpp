@@ -2,6 +2,10 @@
 #include "GL7000Source.h"
 #include <windows.h>
 #include <cstdlib>
+#include <cstdint>
+#include <cstring>
+#include <cctype>
+#include <algorithm>
 
 // gtcusbr.dll の関数シグネチャ (GL7000_SDK/USB/gtcusbr.h より、64bit 版に
 // import lib が無いため typedef + GetProcAddress で解決する)
@@ -18,6 +22,58 @@ namespace {
     PFN_CloseDevice  g_CloseDevice   = nullptr;
     PFN_ReadDevice   g_ReadDevice    = nullptr;
     PFN_WriteDevice  g_WriteDevice   = nullptr;
+
+    std::string upper(std::string s) {
+        for (auto& c : s) c = (char)std::toupper((unsigned char)c);
+        return s;
+    }
+    bool endsWith(const std::string& s, const char* suf) {
+        size_t n = std::strlen(suf);
+        return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+    }
+
+    // 電圧レンジ文字列 → フルスケール(±20000カウント)に相当する電圧 [V]。
+    // データ受信関連仕様書(4): 例 1V レンジは 測定値÷2÷10000 → 20000 で 1.0V。
+    // どの系列(1/2/5)でも 20000 カウント = レンジ値になる。"1-5V" は 5V 相当。
+    double parseRangeVolts(const std::string& rangeIn) {
+        std::string r = upper(rangeIn);
+        size_t dash = r.find('-');
+        if (dash != std::string::npos) r = r.substr(dash + 1);
+        double num = std::atof(r.c_str());
+        if (num <= 0.0) return 0.0;
+        if (endsWith(r, "MV")) return num * 1e-3;
+        if (endsWith(r, "V"))  return num;
+        return 0.0;   // 温度・ひずみ等は未対応
+    }
+
+    // サンプル間隔文字列 ("10MS", "1S", "500US", "1MIN") → 秒
+    double parseIntervalSec(const std::string& sIn) {
+        std::string s = upper(sIn);
+        double num = std::atof(s.c_str());
+        if (num <= 0.0) return 0.0;
+        if (endsWith(s, "US"))  return num * 1e-6;
+        if (endsWith(s, "MS"))  return num * 1e-3;
+        if (endsWith(s, "MIN")) return num * 60.0;
+        if (endsWith(s, "H"))   return num * 3600.0;
+        if (endsWith(s, "S"))   return num;
+        return 0.0;
+    }
+
+    // ":MEAS:OUTP:STAT 3,3,0" のような応答から、空白以降のカンマ区切り数値を取り出す
+    std::vector<long long> parseNumbers(const std::string& resp) {
+        std::vector<long long> out;
+        size_t sp = resp.rfind(' ');
+        std::string body = (sp == std::string::npos) ? resp : resp.substr(sp + 1);
+        size_t start = 0;
+        while (start <= body.size()) {
+            size_t c = body.find(',', start);
+            std::string tok = body.substr(start, c == std::string::npos ? std::string::npos : c - start);
+            if (!tok.empty()) out.push_back(std::atoll(tok.c_str()));
+            if (c == std::string::npos) break;
+            start = c + 1;
+        }
+        return out;
+    }
 }
 
 GL7000Source::GL7000Source(DataBus& bus) : bus_(bus) {
@@ -29,11 +85,21 @@ GL7000Source::~GL7000Source() {
     stop();
 }
 
+void GL7000Source::setError(const std::string& e) {
+    std::lock_guard<std::mutex> lk(errMtx_);
+    lastError_ = e;
+}
+
+std::string GL7000Source::lastError() const {
+    std::lock_guard<std::mutex> lk(errMtx_);
+    return lastError_;
+}
+
 bool GL7000Source::loadDll() {
     if (g_mod) return true;
     g_mod = LoadLibraryA("gtcusbr.dll");
     if (!g_mod) {
-        lastError_ = "gtcusbr.dll のロードに失敗しました";
+        setError("gtcusbr.dll のロードに失敗しました");
         return false;
     }
     g_GetLastError = (PFN_GetLastError)GetProcAddress(g_mod, "GtcUSBr_GetLastError");
@@ -42,7 +108,7 @@ bool GL7000Source::loadDll() {
     g_ReadDevice   = (PFN_ReadDevice)  GetProcAddress(g_mod, "GtcUSBr_ReadDevice");
     g_WriteDevice  = (PFN_WriteDevice) GetProcAddress(g_mod, "GtcUSBr_WriteDevice");
     if (!g_OpenDevice || !g_CloseDevice || !g_ReadDevice || !g_WriteDevice) {
-        lastError_ = "gtcusbr.dll のエクスポート関数解決に失敗しました";
+        setError("gtcusbr.dll のエクスポート関数解決に失敗しました");
         return false;
     }
     return true;
@@ -71,6 +137,18 @@ bool GL7000Source::rawReadLine(std::string& out, unsigned long timeoutMs) {
     }
 }
 
+// ちょうど n バイト読む(部分読み出しは繰り返す)
+bool GL7000Source::rawReadBytes(unsigned char* buf, size_t n, unsigned long timeoutMs) {
+    size_t got = 0;
+    while (got < n) {
+        DWORD read = 0;
+        if (!g_ReadDevice((HANDLE)device_, buf + got, (DWORD)(n - got), &read, timeoutMs) || read == 0)
+            return false;
+        got += read;
+    }
+    return true;
+}
+
 bool GL7000Source::sendCommand(const std::string& cmd) {
     return rawWrite(cmd + "\r\n");
 }
@@ -80,14 +158,58 @@ bool GL7000Source::sendQuery(const std::string& cmd, std::string& response) {
     return rawReadLine(response, 10000);
 }
 
+// バイナリ応答: ASCII ヘッダ "#6nnnnnn" (8バイト, 改行なし) + nnnnnn バイトのデータ。
+// データの後ろにも改行は付かない(Graphtec 純正 C# サンプル BinaryData.cs と同じ読み方)。
+bool GL7000Source::readBinaryBlock(std::vector<unsigned char>& out) {
+    unsigned char hdr[8];
+    if (!rawReadBytes(hdr, 8, 5000)) return false;
+    if (hdr[0] != '#' || hdr[1] != '6') return false;
+    size_t n = 0;
+    for (int i = 2; i < 8; ++i) {
+        if (!std::isdigit(hdr[i])) return false;
+        n = n * 10 + (hdr[i] - '0');
+    }
+    out.resize(n);
+    if (n == 0) return true;
+    return rawReadBytes(out.data(), n, 5000);
+}
+
+bool GL7000Source::setupFifo(const std::string& range, const std::string& sampleInterval) {
+    if (targetFlat_ <= 0) { setError("FIFO: 対象チャンネル番号を取得できませんでした"); return false; }
+
+    fullScaleV_ = parseRangeVolts(range);
+    if (fullScaleV_ <= 0.0) { setError("FIFO: 電圧レンジを解釈できません: " + range); return false; }
+
+    dtSec_ = parseIntervalSec(sampleInterval);
+    // 1ms より速いと本体が最大/最小に圧縮して送るので、1点=1サンプルの前提が崩れる
+    if (dtSec_ < 1e-3) { setError("FIFO: サンプル間隔は 1ms 以上にしてください: " + sampleInterval); return false; }
+
+    std::string rec;
+    if (!sendQuery(":MEAS:OUTP:REC?", rec)) { setError("FIFO: :MEAS:OUTP:REC? に応答がありません"); return false; }
+    std::vector<long long> nums = parseNumbers(rec);
+    if (nums.empty() || nums[0] <= 0) { setError("FIFO: レコード長を解釈できません: " + rec); return false; }
+    recordBytes_ = (size_t)nums[0];
+
+    // レコードの先頭はアナログ CH1-1, CH1-2, ... の順に 2 バイトずつ (OFF の CH も含む)
+    analogOffset_ = (size_t)(targetFlat_ - 1) * 2;
+    if (analogOffset_ + 2 > recordBytes_) { setError("FIFO: レコード長とチャンネル番号が矛盾しています"); return false; }
+
+    // バッファをクリア (応答は "#6000000"、改行なし)
+    if (!sendCommand(":MEAS:OUTP:CLR?")) return false;
+    std::vector<unsigned char> dummy;
+    if (!readBinaryBlock(dummy)) { setError("FIFO: :MEAS:OUTP:CLR? の応答が不正です"); return false; }
+    return true;
+}
+
 bool GL7000Source::start(const std::string& channel, const std::string& range,
-                          const std::string& sampleInterval) {
+                          const std::string& sampleInterval, Mode mode) {
     if (running_.load()) return false;
+    setError("");
     if (!loadDll()) return false;
 
     HANDLE h = g_OpenDevice();
     if (h == INVALID_HANDLE_VALUE || h == nullptr) {
-        lastError_ = "GL7000 が見つかりません(USB接続/ドライバを確認してください)";
+        setError("GL7000 が見つかりません(USB接続/ドライバを確認してください)");
         connected_.store(false);
         return false;
     }
@@ -100,11 +222,13 @@ bool GL7000Source::start(const std::string& channel, const std::string& range,
     // 固定順で1行のCSVに並べて返す。対象チャンネル以外を有効なままにすると
     // 先頭フィールドが対象チャンネルの値にならず、別チャンネル(ノイズ等)を
     // 読んでしまうため、対象以外は明示的にOFFにしてCSVを1チャンネルに絞る。
+    // (FIFO のバイナリレコードは ON/OFF に関係なく全チャンネル分が入る)
     //
     // チャンネル総数はユニット構成(何ユニット×何chか)によって機種ごとに
     // 異なる(実機では 70ch = 7ユニット×10ch だった)ため固定値では決め打ちせず、
     // ":INFO:CH?" で総数を取得し、対象チャンネルの flat 番号は
     // ":AMP:<channel>?" の応答 (例 ":AMP:CH13:INP DC;..." ) から読み取る。
+    targetFlat_ = 0;
     {
         std::string infoResp;
         int totalCh = 0;
@@ -114,15 +238,14 @@ bool GL7000Source::start(const std::string& channel, const std::string& range,
         }
 
         std::string ampResp;
-        int targetFlat = 0;
         if (sendQuery(":AMP:" + channel + "?", ampResp)) {
             size_t p = ampResp.find("CH");
-            if (p != std::string::npos) targetFlat = std::atoi(ampResp.c_str() + p + 2);
+            if (p != std::string::npos) targetFlat_ = std::atoi(ampResp.c_str() + p + 2);
         }
 
-        if (totalCh > 0 && targetFlat > 0) {
+        if (totalCh > 0 && targetFlat_ > 0) {
             for (int i = 1; i <= totalCh; ++i) {
-                if (i != targetFlat)
+                if (i != targetFlat_)
                     sendCommand(":AMP:CH" + std::to_string(i) + ":INP OFF");
             }
         }
@@ -133,9 +256,18 @@ bool GL7000Source::start(const std::string& channel, const std::string& range,
     sendCommand(":DATA:SAMP " + sampleInterval);
     sendCommand(":MEAS:START");
 
+    Mode use = mode;
+    if (use == Mode::Fifo && !setupFifo(range, sampleInterval)) {
+        setError(lastError() + " → Poll(ONECSV) 方式で取得します");
+        use = Mode::Poll;
+    }
+    activeMode_.store((int)use);
+    timingWidth_.store(-1.0);
+    overflows_.store(0);
+
     connected_.store(true);
     running_.store(true);
-    thread_ = std::thread(&GL7000Source::pollLoop, this);
+    thread_ = std::thread(use == Mode::Fifo ? &GL7000Source::fifoLoop : &GL7000Source::pollLoop, this);
     return true;
 }
 
@@ -150,20 +282,136 @@ void GL7000Source::stop() {
     connected_.store(false);
 }
 
+void GL7000Source::pushSample(double t, double volt) {
+    bus_.push(chVolt, t, volt);
+    double k = voltToNewton_.load();
+    if (k != 0.0)
+        bus_.push(chForce, t, (volt - zeroOffsetV_.load()) * k);
+}
+
+// ------------------------------------------------------------
+// Poll 方式 (":MEAS:OUTP:ONECSV?")
+// ------------------------------------------------------------
 void GL7000Source::pollLoop() {
     std::string line;
     while (running_.load()) {
+        double tSend = NowSeconds();
         if (!sendQuery(":MEAS:OUTP:ONECSV?", line)) {
             Sleep(2);
             continue;
         }
+        double tRecv = NowSeconds();
         // 応答例: "+1.000,-0.500,2010,LLLLLLLL,LLLL,LLLL"
         // 先頭カンマ区切りの1フィールド目が対象アンプCHの電圧値[V]。
         double volt = std::atof(line.c_str());
-        double now = NowSeconds() - timeOffset_.load();
-        bus_.push(chVolt, now, volt);
-        double k = voltToNewton_.load();
-        if (k != 0.0)
-            bus_.push(chForce, now, (volt - zeroOffsetV_.load()) * k);
+        // 本体が値を確定したのは送信〜受信のどこか → 中点を時刻とする
+        pushSample(0.5 * (tSend + tRecv) - timeOffset_.load(), volt);
+    }
+}
+
+// ------------------------------------------------------------
+// Fifo 方式 (":MEAS:OUTP:ACK?")
+// ------------------------------------------------------------
+// サンプル k が本体 FIFO に入った PC 時刻を T(k) = t0 + k*dt とモデル化し、t0 を推定する。
+// 1回の ACK? (送信 tSend, ヘッダ受信 tRecv) で n 点 (番号 k0..k0+n-1) を受け取ったとき、
+//   * 最後の点 k0+n-1 は本体が応答を作った時点(≦tRecv)で既に FIFO にあった
+//       → t0 ≦ tRecv - (k0+n-1)*dt         (上限)
+//   * 次の点 k0+n は応答を作った時点(≧tSend)ではまだ無かった
+//       → t0 >  tSend - (k0+n)*dt           (下限)
+// これを毎回積み重ねて区間 [L, H] を狭め、中点を t0 とする。区間幅は概ね USB 往復時間まで
+// 縮まる。水晶の周波数差によるドリフトを許すため、経過時間に応じて区間を少し広げてから
+// 交差を取る(100ppm)。A/D から FIFO 格納までの本体内部遅延は一定とみなし、
+// 「Force delay」(残留遅延補正)に含めて扱う。
+void GL7000Source::fifoLoop() {
+    const double kDriftPerSec = 100e-6;
+    std::vector<unsigned char> blk;
+    blk.reserve(recordBytes_ * 5000);
+
+    unsigned long long k = 0;          // 次に受け取るサンプルの番号
+    double L = -1e300, H = 1e300;      // t0 の下限・上限
+    bool   haveH = false;
+    double lastPollT = 0.0;
+    double lastPushedT = -1e300;
+    double lastStatT = NowSeconds();
+    long long lastBreak = -1;
+
+    auto resync = [&]() {
+        // 応答の読み残しを捨ててバッファをクリアし、番号と推定をやり直す
+        std::string junk;
+        while (rawReadLine(junk, 50)) {}
+        if (sendCommand(":MEAS:OUTP:CLR?")) readBinaryBlock(blk);
+        k = 0; L = -1e300; H = 1e300; haveH = false;
+        timingWidth_.store(-1.0);
+    };
+
+    while (running_.load()) {
+        double tSend = NowSeconds();
+        if (!sendCommand(":MEAS:OUTP:ACK?")) { Sleep(2); continue; }
+        if (!readBinaryBlock(blk)) {
+            setError("FIFO: ACK? の応答が不正です。再同期します");
+            resync();
+            continue;
+        }
+        double tRecv = NowSeconds();
+        if (blk.size() % recordBytes_ != 0) {
+            setError("FIFO: 受信バイト数がレコード長の倍数ではありません。再同期します");
+            resync();
+            continue;
+        }
+        size_t n = blk.size() / recordBytes_;
+
+        // ---- t0 の区間推定 ----
+        if (haveH) {
+            double slack = kDriftPerSec * (tRecv - lastPollT);
+            L -= slack; H += slack;
+        }
+        lastPollT = tRecv;
+        unsigned long long kNext = k + n;
+        double lo = tSend - (double)kNext * dtSec_;
+        L = std::max(L, lo);
+        if (kNext > 0) {
+            double hi = tRecv - (double)(kNext - 1) * dtSec_;
+            H = std::min(H, hi);
+            haveH = true;
+            if (L > H) { L = lo; H = hi; }   // 矛盾(PC のスリープ等)したら今回の観測からやり直す
+        }
+
+        if (haveH && n > 0) {
+            double t0 = 0.5 * (L + H);
+            timingWidth_.store(H - L);
+            double off = timeOffset_.load();
+            for (size_t j = 0; j < n; ++j) {
+                const unsigned char* r = blk.data() + j * recordBytes_ + analogOffset_;
+                int16_t raw = (int16_t)(((uint16_t)r[0] << 8) | r[1]);   // ビッグエンディアン
+                double volt = (double)raw / 20000.0 * fullScaleV_;
+                double t = t0 + (double)(k + j) * dtSec_ - off;
+                // t0 の更新で時刻が逆行しないようにする(補間・記録が単調増加を前提とするため)
+                if (t <= lastPushedT) t = lastPushedT + 1e-6;
+                lastPushedT = t;
+                pushSample(t, volt);
+            }
+        }
+        k = kNext;
+
+        // ---- FIFO 溢れの監視 (約1秒ごと) ----
+        if (tRecv - lastStatT > 1.0) {
+            lastStatT = tRecv;
+            std::string stat;
+            if (sendQuery(":MEAS:OUTP:STAT?", stat)) {
+                std::vector<long long> v = parseNumbers(stat);   // BufferSize, DataNo, Break
+                if (v.size() >= 3) {
+                    if (lastBreak >= 0 && v[2] > lastBreak) {
+                        overflows_.fetch_add(1);
+                        setError("FIFO: 本体バッファが溢れてデータが欠落しました。再同期します");
+                        resync();
+                        lastBreak = -1;
+                        continue;
+                    }
+                    lastBreak = v[2];
+                }
+            }
+        }
+
+        if (n == 0) Sleep(1);
     }
 }
