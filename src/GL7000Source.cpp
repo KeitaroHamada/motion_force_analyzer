@@ -59,6 +59,24 @@ namespace {
         return 0.0;
     }
 
+    // "CH2-3" → 13 (アナログユニットは 1 ユニット 10ch)。"CH13" 形式もそのまま受け付ける。
+    int channelToFlat(const std::string& chIn) {
+        std::string ch = upper(chIn);
+        size_t p = ch.find("CH");
+        if (p == std::string::npos) return 0;
+        const char* s = ch.c_str() + p + 2;
+        char* end = nullptr;
+        long a = std::strtol(s, &end, 10);
+        if (end == s || a <= 0) return 0;
+        if (*end == '-') {
+            const char* s2 = end + 1;
+            long b = std::strtol(s2, &end, 10);
+            if (end == s2 || b <= 0 || b > 10) return 0;
+            return (int)((a - 1) * 10 + b);
+        }
+        return (int)a;
+    }
+
     // ":MEAS:OUTP:STAT 3,3,0" のような応答から、空白以降のカンマ区切り数値を取り出す
     std::vector<long long> parseNumbers(const std::string& resp) {
         std::vector<long long> out;
@@ -237,10 +255,15 @@ bool GL7000Source::start(const std::string& channel, const std::string& range,
             if (sp != std::string::npos) totalCh = std::atoi(infoResp.c_str() + sp + 1);
         }
 
+        // 対象チャンネルの通し番号。"CH2-3" (ユニット2 の CH3) → (2-1)*10+3 = 13。
+        // 実機 (GL7000 fw 2.20) の ":AMP:CH2-3?" 応答は ":AMP:CH2-3:INP DC;..." と
+        // ユニット-CH 形式をそのまま返すので、応答の "CH" 直後を atoi すると 2 になってしまう
+        // (以前はこれで別チャンネルを対象と誤認していた)。指定文字列から直接求め、
+        // 応答は問い合わせが通ることの確認にだけ使う。
+        targetFlat_ = channelToFlat(channel);
         std::string ampResp;
-        if (sendQuery(":AMP:" + channel + "?", ampResp)) {
-            size_t p = ampResp.find("CH");
-            if (p != std::string::npos) targetFlat_ = std::atoi(ampResp.c_str() + p + 2);
+        if (!sendQuery(":AMP:" + channel + "?", ampResp) || ampResp.find("CH") == std::string::npos) {
+            setError("チャンネル指定 " + channel + " に GL7000 が応答しません");
         }
 
         if (totalCh > 0 && targetFlat_ > 0) {
@@ -334,6 +357,7 @@ void GL7000Source::fifoLoop() {
     double lastPushedT = -1e300;
     double lastStatT = NowSeconds();
     long long lastBreak = -1;
+    bool invalidSeen = false;
 
     auto resync = [&]() {
         // 応答の読み残しを捨ててバッファをクリアし、番号と推定をやり直す
@@ -383,6 +407,15 @@ void GL7000Source::fifoLoop() {
             for (size_t j = 0; j < n; ++j) {
                 const unsigned char* r = blk.data() + j * recordBytes_ + analogOffset_;
                 int16_t raw = (int16_t)(((uint16_t)r[0] << 8) | r[1]);   // ビッグエンディアン
+                // 正常値は ±20000 (フルスケール) 付近まで。OFF の CH は 32766 (0x7FFE) が入り、
+                // オーバーレンジ等も同様の特殊値になるので、電圧に換算せず捨てる
+                if (raw > 30000 || raw < -30000) {
+                    if (!invalidSeen) {
+                        setError("FIFO: 対象チャンネルが無効値(OFF/オーバーレンジ)を返しています");
+                        invalidSeen = true;
+                    }
+                    continue;
+                }
                 double volt = (double)raw / 20000.0 * fullScaleV_;
                 double t = t0 + (double)(k + j) * dtSec_ - off;
                 // t0 の更新で時刻が逆行しないようにする(補間・記録が単調増加を前提とするため)

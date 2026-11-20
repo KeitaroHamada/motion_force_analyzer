@@ -368,7 +368,16 @@ int main(int argc, char** argv) {
                         sf << "    \"" << bus.channelName(c) << "\": " << (ok ? s.v : 0.0)
                            << (c + 1 < nCh ? ",\n" : "\n");
                     }
-                    sf << "  }\n";
+                    sf << "  },\n";
+                    // 起動以降の総サンプル数(差分を取ればサンプリングレートや取りこぼしを確認できる)
+                    sf << "  \"sample_counts\": {\n";
+                    for (int c = 0; c < nCh; ++c) {
+                        const Channel* ch = bus.channel(c);
+                        sf << "    \"" << bus.channelName(c) << "\": " << (ch ? ch->seq() : 0)
+                           << (c + 1 < nCh ? ",\n" : "\n");
+                    }
+                    sf << "  },\n";
+                    sf << "  \"t\": " << nowStatus << "\n";
                     sf << "}\n";
                 }
             }
