@@ -36,7 +36,6 @@ add_executable(MotionForceAnalyzer
     src/main.cpp
     src/DataBus.cpp
     src/NatNetSource.cpp
-    src/SerialSource.cpp
     src/GL7000Source.cpp
     src/Recorder.cpp
     src/Player.cpp

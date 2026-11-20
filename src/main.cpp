@@ -28,7 +28,6 @@
 
 #include "DataBus.h"
 #include "NatNetSource.h"
-#include "SerialSource.h"
 #include "GL7000Source.h"
 #include "Recorder.h"
 #include "Player.h"
@@ -75,7 +74,9 @@ enum class Mode { Live, Replay };
 // 一定時間後の自動停止までを行うためのオプション。指定が無ければ従来通り
 // 手動操作の Live 画面が開くだけで、挙動は変わらない。
 struct CliArgs {
-    std::string serial;              // --serial COM7
+    std::string gl7000Channel;       // --gl7000-channel CH2-3
+    std::string gl7000Range;         // --gl7000-range 1V
+    std::string gl7000Sample;        // --gl7000-sample 10MS
     bool        trackSet = false;    // --track skeleton|rigidbody
     int         track = 0;
     bool        idSet = false;       // --id N (rigidBodyId / skeletonId 共通)
@@ -102,7 +103,13 @@ static CliArgs parseArgs(int argc, char** argv) {
         auto val = [&](const char* def) -> std::string {
             return (i + 1 < argc) ? std::string(argv[++i]) : std::string(def);
         };
-        if      (s == "--serial")     a.serial = val("");
+        if      (s == "--gl7000-channel") a.gl7000Channel = val("");
+        else if (s == "--gl7000-range")   a.gl7000Range = val("");
+        else if (s == "--gl7000-sample")  a.gl7000Sample = val("");
+        else if (s == "--serial") {
+            val("");
+            std::fprintf(stderr, "warning: --serial is no longer supported (Arduino input was removed; force input is GL7000 only)\n");
+        }
         else if (s == "--track")      { a.trackSet = true; a.track = (val("rigidbody") == "skeleton") ? 0 : 1; }
         else if (s == "--id")         { a.idSet = true; a.id = std::atoi(val("1").c_str()); }
         else if (s == "--bone")       { a.boneSet = true; a.bone = std::atoi(val("0").c_str()); }
@@ -156,7 +163,6 @@ int main(int argc, char** argv) {
     // ---- データ系 ----
     DataBus       bus;
     NatNetSource  natnet(bus);
-    SerialSource  serial(bus);
     GL7000Source  gl7000(bus);
     Recorder      recorder(bus);
     Player        player;
@@ -164,8 +170,6 @@ int main(int argc, char** argv) {
 
     // UI 状態
     Mode   mode = Mode::Live;
-    char   comPort[16]   = "COM7";
-    int    forceInputMode = 0;         // 0=Serial(Arduino), 1=GL7000(USB)
     char   gl7000Channel[16]  = "CH2-3";  // 床反力計の実配線 (Analog Unit2 CH3)
     char   gl7000Range[16]    = "1V";
     char   gl7000SampInt[16]  = "10MS";
@@ -186,7 +190,9 @@ int main(int argc, char** argv) {
     std::string zeroMsg;
 
     // CLI 引数によるデフォルト値の上書き(ヘッドレス自動運転用)
-    if (!cli.serial.empty()) std::snprintf(comPort, sizeof(comPort), "%s", cli.serial.c_str());
+    if (!cli.gl7000Channel.empty()) std::snprintf(gl7000Channel, sizeof(gl7000Channel), "%s", cli.gl7000Channel.c_str());
+    if (!cli.gl7000Range.empty())   std::snprintf(gl7000Range,   sizeof(gl7000Range),   "%s", cli.gl7000Range.c_str());
+    if (!cli.gl7000Sample.empty())  std::snprintf(gl7000SampInt, sizeof(gl7000SampInt), "%s", cli.gl7000Sample.c_str());
     if (cli.trackSet)        trackMode = cli.track;
     if (cli.idSet)          { rigidBodyId = cli.id; skeletonId = cli.id; }
     if (cli.boneSet)         boneIndex = cli.bone;
@@ -195,8 +201,6 @@ int main(int argc, char** argv) {
     if (cli.calibSet)        forceVoltToNewton = cli.calib;
     if (cli.zeroSet)         forceZeroV = cli.zeroOffset;
     // 接続直後のサンプルから反映されるよう、ループ前にも一度設定しておく
-    serial.setForceCalibration(forceVoltToNewton);
-    serial.setZeroOffset(forceZeroV);
     gl7000.setForceCalibration(forceVoltToNewton);
     gl7000.setZeroOffset(forceZeroV);
 
@@ -238,18 +242,18 @@ int main(int argc, char** argv) {
         glfwPollEvents();
 
         // ---- ヘッドレス自動運転(--autostart) ----
-        // Serial/NatNet 接続 → 両方つながったら記録開始 → --duration 経過で
+        // GL7000/NatNet 接続 → 両方つながったら記録開始 → --duration 経過で
         // 記録停止しウィンドウを閉じる、という一連の流れをボタン操作なしで行う。
         // trackMode/skeletonId/boneIndex/rigidBodyId は下の Live UI ブロックで
         // 毎フレーム natnet.setXxxTarget() に反映されるので、ここでは
         // start()/stop() の呼び出しだけ行えばよい。
         if (cli.autostart && mode == Mode::Live) {
             if (!autoConnectIssued) {
-                if (!serial.connected()) serial.start(comPort, 115200);
+                if (!gl7000.connected()) gl7000.start(gl7000Channel, gl7000Range, gl7000SampInt);
                 if (!natnet.connected()) natnet.start();
                 autoConnectIssued = true;
             }
-            if (!autoRecordStarted && serial.connected() && natnet.connected() && !recorder.recording()) {
+            if (!autoRecordStarted && gl7000.connected() && natnet.connected() && !recorder.recording()) {
                 recorder.start(csvPath, recordHz);
                 autoRecordStarted = true;
                 autoRecordStartAt = NowSeconds();
@@ -272,7 +276,6 @@ int main(int argc, char** argv) {
                 std::ofstream sf(cli.status, std::ios::out | std::ios::trunc);
                 if (sf) {
                     sf << "{\n";
-                    sf << "  \"serial_connected\": " << (serial.connected() ? "true" : "false") << ",\n";
                     sf << "  \"gl7000_connected\": " << (gl7000.connected() ? "true" : "false") << ",\n";
                     sf << "  \"natnet_connected\": " << (natnet.connected() ? "true" : "false") << ",\n";
                     sf << "  \"recording\": " << (recorder.recording() ? "true" : "false") << ",\n";
@@ -314,28 +317,10 @@ int main(int argc, char** argv) {
         if (ImGui::RadioButton("Replay", mode == Mode::Replay)) mode = Mode::Replay;
 
         if (mode == Mode::Live) {
-            // --- 床反力計 入力ソース選択 (Arduino Serial / GL7000 USB直結) ---
-            ImGui::Text("Force input:");
-            ImGui::SameLine();
-            if (ImGui::RadioButton("Serial (Arduino)", forceInputMode == 0)) forceInputMode = 0;
-            ImGui::SameLine();
-            if (ImGui::RadioButton("GL7000 (USB)", forceInputMode == 1)) forceInputMode = 1;
-
-            if (forceInputMode == 0) {
-                // --- Serial 接続 ---
-                ImGui::SetNextItemWidth(200);
-                ImGui::InputText("COM Port", comPort, sizeof(comPort));
+            // --- 床反力計: GL7000 (USB) 接続 ---
+            {
+                ImGui::Text("Force (GL7000):");
                 ImGui::SameLine();
-                if (!serial.connected()) {
-                    if (ImGui::Button("Connect Serial")) serial.start(comPort, 115200);
-                } else {
-                    if (ImGui::Button("Disconnect Serial")) serial.stop();
-                }
-                ImGui::SameLine();
-                ImGui::TextColored(serial.connected() ? ImVec4(0,1,0,1) : ImVec4(1,0.4f,0.4f,1),
-                                   serial.connected() ? "Serial: OK" : "Serial: --");
-            } else {
-                // --- GL7000 (USB) 接続 ---
                 ImGui::SetNextItemWidth(100);
                 ImGui::InputText("Channel", gl7000Channel, sizeof(gl7000Channel));
                 ImGui::SameLine();
@@ -394,8 +379,6 @@ int main(int argc, char** argv) {
             }
             if (!zeroMsg.empty()) ImGui::TextDisabled("%s", zeroMsg.c_str());
             // atomic store なので毎フレーム反映しても軽い
-            serial.setForceCalibration(forceVoltToNewton);
-            serial.setZeroOffset(forceZeroV);
             gl7000.setForceCalibration(forceVoltToNewton);
             gl7000.setZeroOffset(forceZeroV);
 
@@ -729,7 +712,6 @@ int main(int argc, char** argv) {
     // ---- 後片付け ----
     metronome.stop();
     recorder.stop();
-    serial.stop();
     gl7000.stop();
     natnet.stop();
 
