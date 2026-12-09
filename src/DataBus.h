@@ -37,8 +37,11 @@ public:
 
     void   push(double t, double v);
     // 描画用に最新 N 点(または全部)を time/value 配列にコピー
+    // 時刻が [sinceSeconds, untilSeconds] のサンプルをコピーする
+    // (since < 0 なら下限なし、until < 0 なら上限なし)。
+    // Live の表示遅延では until = 現在 - 遅延 を渡し、全ソースがそろった区間だけ描く
     void   snapshot(std::vector<double>& outT, std::vector<double>& outV,
-                    double sinceSeconds = -1.0) const;
+                    double sinceSeconds = -1.0, double untilSeconds = -1.0) const;
     size_t size() const;
     std::string name() const { return name_; }
 

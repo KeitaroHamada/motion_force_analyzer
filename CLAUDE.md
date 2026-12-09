@@ -120,6 +120,11 @@ Phase 2 で追加:
   Player は v1 (一定周期で最新値を並べた旧形式、`_t` の重複を除去) も読める。
 - X-Y / 統計は 2 チャンネルを共通時刻グリッド(既定 100Hz)に線形補間して計算
   (`Max gap` 0.1s を超える欠損はまたがない)
+- Live 表示の遅延 `Display delay` [ms] (既定 200、CLI `--display-delay-ms`):
+  時系列と X-Y は [現在 − 遅延 − Window, 現在 − 遅延] を描き、X 軸はこの区間に固定
+  (Pause 中はバッファ全体 + AutoFit)。全ソースがそろった区間だけ描くので位相がずれない。
+  各チャンネルの最新サンプルの遅れの最大を `lag max` として表示 (遅延を超えるとオレンジ)。
+  `Channel::snapshot(t, v, since, until)` で区間を切り出す。記録には影響しない
 - 時系列プロットの Y 軸固定 (Fix Y range / Y min / Y max)
 - 時系列プロットのチャンネル表示 ON/OFF (Show: チェックボックス + All/None)。
   チャンネル名で保持するので Live/Replay 間で設定が引き継がれる。非表示チャンネルは snapshot もしない。
@@ -129,7 +134,7 @@ Phase 2 で追加:
 - ヘッドレス自動運転用 CLI 引数: `--target rb:<名前|ID>` / `--target sk:<スケルトン>:<ボーン>`
   (複数可。旧 `--track/--id/--bone` も互換) `--gl7000-channel` `--gl7000-range`
   `--gl7000-sample` `--gl7000-mode fifo|poll` `--no-exposure-time` `--mc-delay-ms`
-  `--force-delay-ms` `--record path.csv` `--autostart` `--duration SEC`
+  `--force-delay-ms` `--display-delay-ms` `--record path.csv` `--autostart` `--duration SEC`
   `--status path.json`(既定 `status.json`、`""` で無効) `--calib K` `--zero-offset V0`
   (`--serial` / `--record-hz` は廃止、警告して無視)。`--autostart` は GL7000 と NatNet が
   つながり、`--target` の解決が済んでから記録を始める。

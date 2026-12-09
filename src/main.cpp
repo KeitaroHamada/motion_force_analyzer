@@ -167,7 +167,8 @@ struct CliArgs {
     bool        noExposureTime = false; // --no-exposure-time (MC を受信時刻で記録)
     double      mcDelayMs = 0.0;     // --mc-delay-ms  (MC の残留遅延補正 [ms])
     double      forceDelayMs = 0.0;  // --force-delay-ms (床反力の残留遅延補正 [ms])
-    std::string impact;              // --impact CSV (衝撃試験を解析して終了)
+    double      displayDelayMs = 200.0; // --display-delay-ms (Live 表示を遅らせる量 [ms])
+    std::string impact;             // --impact CSV (衝撃試験を解析して終了)
     std::string impactMc;            // --impact-mc NAME   (既定: 最初の *.Y)
     std::string impactForce;         // --impact-force NAME (既定: Force.N → Force.V)
 };
@@ -204,6 +205,7 @@ static CliArgs parseArgs(int argc, char** argv) {
         else if (s == "--no-exposure-time") a.noExposureTime = true;
         else if (s == "--mc-delay-ms")    a.mcDelayMs = std::atof(val("0").c_str());
         else if (s == "--force-delay-ms") a.forceDelayMs = std::atof(val("0").c_str());
+        else if (s == "--display-delay-ms") a.displayDelayMs = std::atof(val("200").c_str());
         else if (s == "--impact")         a.impact = val("");
         else if (s == "--impact-mc")      a.impactMc = val("");
         else if (s == "--impact-force")   a.impactForce = val("");
@@ -276,6 +278,9 @@ int main(int argc, char** argv) {
     char   loadPath[512] = "squat_record.csv";
     double windowSec     = 10.0;   // 時系列表示の時間窓
     bool   paused        = false;
+    // Live 表示の遅延 [ms]。ソースごとに届くまでの遅れ(GL7000 FIFO はまとめて届く)が
+    // 違うので、現在 - 遅延 までを描いて全チャンネルの右端と X-Y の対応をそろえる
+    double displayDelayMs = cli.displayDelayMs;
 
     // 力の校正: Force.N = (Force.V - forceZeroV) * forceVoltToNewton
     double forceVoltToNewton = 0.0;   // [N/V] 0 なら Force.N を出さない
@@ -438,6 +443,7 @@ int main(int argc, char** argv) {
                     sf << "  \"natnet_latency_ms\": " << natnet.latencySeconds() * 1e3 << ",\n";
                     sf << "  \"mc_exposure_time\": " << (mcUseExposureTime ? "true" : "false") << ",\n";
                     sf << "  \"mc_delay_ms\": " << mcDelayMs << ",\n";
+                    sf << "  \"display_delay_ms\": " << displayDelayMs << ",\n";
                     sf << "  \"force_delay_ms\": " << forceDelayMs << ",\n";
                     sf << "  \"recording\": " << (recorder.recording() ? "true" : "false") << ",\n";
                     sf << "  \"rows_written\": " << recorder.rowsWritten() << ",\n";
@@ -909,6 +915,42 @@ int main(int argc, char** argv) {
         }
 
         ImGui::InputDouble("Window (s)", &windowSec, 1.0, 5.0, "%.1f");
+        if (windowSec < 0.5) windowSec = 0.5;
+
+        // Live の表示遅延と、各チャンネルが今どれだけ遅れて届いているか (遅延の目安)
+        double liveNow = NowSeconds();
+        if (mode == Mode::Live) {
+            ImGui::SetNextItemWidth(120);
+            ImGui::InputDouble("Display delay [ms]", &displayDelayMs, 10.0, 100.0, "%.0f");
+            if (displayDelayMs < 0.0) displayDelayMs = 0.0;
+            if (displayDelayMs > 5000.0) displayDelayMs = 5000.0;
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("現在 - この時間 までを表示する。全チャンネルのデータがそろった区間だけを\n"
+                                  "描くので、力と MC の位相や X-Y の対応がずれない。\n"
+                                  "右の lag (最新サンプルの遅れ) の最大より少し大きくする");
+            double maxLag = -1.0;
+            std::string maxLagName;
+            for (int c = 0; c < bus.channelCount(); ++c) {
+                const Channel* ch = bus.channel(c);
+                Sample s;
+                if (!ch || !ch->latest(s)) continue;
+                double lag = liveNow - s.t;
+                if (lag < 0.0 || lag > 2.0) continue;   // 止まっているチャンネルは除外
+                if (lag > maxLag) { maxLag = lag; maxLagName = bus.channelName(c); }
+            }
+            ImGui::SameLine();
+            if (maxLag >= 0.0) {
+                bool short_ = maxLag * 1e3 > displayDelayMs;
+                ImGui::TextColored(short_ ? ImVec4(1, 0.6f, 0.2f, 1) : ImVec4(0.6f, 0.6f, 0.6f, 1),
+                                   "lag max %.0f ms (%s)%s", maxLag * 1e3, maxLagName.c_str(),
+                                   short_ ? "  > display delay" : "");
+            } else {
+                ImGui::TextDisabled("lag: -");
+            }
+        }
+        // Live の表示区間 [viewStart, viewEnd]。Pause 中はバッファ全体
+        double viewEnd   = liveNow - displayDelayMs * 1e-3;
+        double viewStart = viewEnd - windowSec;
 
         ImGui::Checkbox("Fix Y range", &fixedYRange);
         ImGui::SameLine();
@@ -951,18 +993,23 @@ int main(int argc, char** argv) {
         ImGui::BeginChild("timeseries", ImVec2(leftW, 0), true);
         if (ImPlot::BeginPlot("Time Series", ImVec2(-1, -1))) {
             ImPlotAxisFlags yFlags = fixedYRange ? ImPlotAxisFlags_None : ImPlotAxisFlags_AutoFit;
-            ImPlot::SetupAxes("time [s]", "value", ImPlotAxisFlags_AutoFit, yFlags);
+            // Live 表示中は X 軸を表示区間に固定 (右端 = 現在 - 表示遅延 で一定速度で流れる)
+            bool liveScroll = (mode == Mode::Live && !paused);
+            ImPlot::SetupAxes("time [s]", "value",
+                              liveScroll ? ImPlotAxisFlags_None : ImPlotAxisFlags_AutoFit, yFlags);
+            if (liveScroll)
+                ImPlot::SetupAxisLimits(ImAxis_X1, viewStart, viewEnd, ImGuiCond_Always);
             if (fixedYRange)
                 ImPlot::SetupAxisLimits(ImAxis_Y1, plotYMin, plotYMax, ImGuiCond_Always);
 
             if (mode == Mode::Live) {
-                double now = NowSeconds();
-                double since = paused ? -1.0 : (now - windowSec);
+                double since = paused ? -1.0 : viewStart;
+                double until = paused ? -1.0 : viewEnd;
                 int nCh = bus.channelCount();
                 for (int c = 0; c < nCh; ++c) {
                     const Channel* ch = bus.channel(c);
                     if (!ch || !isVisible(bus.channelName(c))) continue;  // 非表示ならコピーもしない
-                    ch->snapshot(tA, vA, since);
+                    ch->snapshot(tA, vA, since, until);
                     if (!tA.empty())
                         ImPlot::PlotLine(bus.channelName(c).c_str(),
                                          tA.data(), vA.data(), (int)tA.size());
@@ -1018,12 +1065,12 @@ int main(int argc, char** argv) {
         // XY データ取得
         tA.clear(); vA.clear(); tB.clear(); vB.clear();
         if (mode == Mode::Live) {
-            double now = NowSeconds();
-            double since = paused ? -1.0 : (now - windowSec);
+            double since = paused ? -1.0 : viewStart;
+            double until = paused ? -1.0 : viewEnd;
             const Channel* cx = bus.channel(xyChX);
             const Channel* cy = bus.channel(xyChY);
-            if (cx) cx->snapshot(tA, vA, since);
-            if (cy) cy->snapshot(tB, vB, since);
+            if (cx) cx->snapshot(tA, vA, since, until);
+            if (cy) cy->snapshot(tB, vB, since, until);
         } else if (player.loaded()) {
             player.slice(xyChX, playPos, tA, vA);
             player.slice(xyChY, playPos, tB, vB);

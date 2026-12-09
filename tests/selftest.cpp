@@ -36,6 +36,22 @@ static void testReadSince() {
     CHECK(out.size() == 8 && out.front().v == 120.0 && out.back().v == 190.0);
 }
 
+// Live の表示遅延で使う [since, until] の切り出し
+static void testSnapshotRange() {
+    std::printf("[Channel::snapshot since/until]\n");
+    Channel ch("x", 16);
+    for (int i = 0; i < 10; ++i) ch.push(i * 0.1, (double)i);   // t = 0.0 .. 0.9
+    std::vector<double> t, v;
+    ch.snapshot(t, v);
+    CHECK(t.size() == 10);
+    ch.snapshot(t, v, 0.25, 0.65);                                // 0.3 .. 0.6
+    CHECK(t.size() == 4 && v.front() == 3.0 && v.back() == 6.0);
+    ch.snapshot(t, v, -1.0, 0.45);                                // 0.0 .. 0.4
+    CHECK(t.size() == 5 && v.back() == 4.0);
+    ch.snapshot(t, v, 0.75);                                      // 0.8 .. 0.9
+    CHECK(t.size() == 2 && v.front() == 8.0);
+}
+
 static void testRecordRoundTrip() {
     std::printf("[Recorder -> Player round trip]\n");
     DataBus bus;
@@ -194,6 +210,7 @@ static void testImpact() {
 
 int main() {
     testReadSince();
+    testSnapshotRange();
     testRecordRoundTrip();
     testPlayerV1();
     testResample();

@@ -79,6 +79,11 @@ ctest --test-dir build -C Release
      必要なボーンの数だけ繰り返す
    - Sync: 衝撃試験で求めた残留遅延があれば `MC delay` / `Force delay` に入力
 4. 時系列グラフに `<ボーン名>.X/Y/Z` と `Force.V`(校正済みなら `Force.N`)が表示される
+   - 表示は `Display delay`(既定 200 ms)だけ遅らせ、「現在 − 遅延」までを描く。
+     ソースごとに届くまでの遅れが違う(GL7000 FIFO はまとめて届く)ので、全チャンネルが
+     そろった区間だけを描き、力と MC の位相や X-Y の対応をずらさないため。
+     横の `lag max` (最新サンプルの遅れの最大)が遅延を超えるとオレンジになるので、
+     その場合は `Display delay` を大きくする。記録には影響しない
 5. 記録: CSV Path を決めて Start Rec → 終了で Stop Rec
    (記録中はターゲットと同期設定を変更できない)
 
@@ -141,6 +146,7 @@ MotionForceAnalyzer.exe --autostart --duration 60 --record trial01.csv ^
 | `--gl7000-mode fifo\|poll` | GL7000 の取得方式(既定 fifo) |
 | `--no-exposure-time` | MC を受信時刻で記録する(露光時刻補正を無効化) |
 | `--mc-delay-ms` `--force-delay-ms` | 残留遅延補正 [ms] |
+| `--display-delay-ms MS` | Live 表示の遅延 [ms](既定 200。表示のみで記録には影響しない) |
 | `--calib K` `--zero-offset V0` | 力の校正 |
 | `--record path.csv` `--autostart` `--duration SEC` | 記録の自動開始と自動終了 |
 | `--status path.json` | 状態ファイル(既定 `status.json`、`""` で無効) |

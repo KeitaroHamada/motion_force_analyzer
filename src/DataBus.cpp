@@ -56,7 +56,7 @@ bool Channel::latest(Sample& out) const {
 }
 
 void Channel::snapshot(std::vector<double>& outT, std::vector<double>& outV,
-                       double sinceSeconds) const {
+                       double sinceSeconds, double untilSeconds) const {
     std::lock_guard<std::mutex> lk(mtx_);
     outT.clear();
     outV.clear();
@@ -70,6 +70,7 @@ void Channel::snapshot(std::vector<double>& outT, std::vector<double>& outV,
     for (size_t i = 0; i < count_; ++i) {
         const Sample& s = buf_[(start + i) % capacity_];
         if (sinceSeconds >= 0.0 && s.t < sinceSeconds) continue;
+        if (untilSeconds >= 0.0 && s.t > untilSeconds) continue;
         outT.push_back(s.t);
         outV.push_back(s.v);
     }
