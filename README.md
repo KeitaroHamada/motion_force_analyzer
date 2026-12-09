@@ -57,7 +57,7 @@ cmake --build build --config Release
 出力: `MotionForceAnalyzer.exe`(NatNet DLL / gtcusbr.dll は自動コピー)
 
 ### 自己テスト(ハードウェア不要)
-記録 → 再生の往復、旧形式 CSV の読み込み、共通時刻グリッドへの補間を検証する。
+記録 → 再生の往復、旧形式 CSV の読み込み、共通時刻グリッドへの補間、衝撃試験の遅延推定を検証する。
 ```bat
 build\Release\MotionForceAnalyzerTests.exe
 rem または
@@ -87,6 +87,46 @@ ctest --test-dir build -C Release
 2. Speed / Seek で操作。「Recording conditions」で記録時の同期・校正条件を確認できる
 3. X ch / Y ch を選んで相関を観察(Sync Hz / Max gap で補間条件を変更可)
 
+### 衝撃試験による残留遅延の測定
+
+**いつやるか**: 毎回の計測ではなく、装置構成が決まったときに 1 回やる校正。
+- 本番(被験者計測)の前に 1 回測り、`MC delay` / `Force delay` に入れてから計測する
+- 次を変えたらやり直す: GL7000 のサンプル間隔・レンジ・フィルタ / Motive のカメラ
+  フレームレート・露光・フィルタ等の処理設定 / PC・ケーブル・アンプなど機材の組み合わせ
+- (任意) 実験日の最初に数回叩き、値が大きく変わっていないか確認する
+
+**事前確認**: GL7000 が 1MS〜2MS で FIFO 取得できるか(実機未確認)。`status.json` の
+`gl7000_mode` が `fifo` のままで、`gl7000_overflows` が増えず、`sample_counts` の Force が
+サンプル間隔どおりに増えていれば OK。
+Poll にフォールバックする場合はサンプル間隔を粗くして再確認する。
+
+**手順**:
+1. 当てる物(マーカーを付けた剛体)を Add target し、Force は FIFO で接続する。
+   **Sample は 1MS〜2MS など細かくする**のが望ましい(10MS だと力の立ち上がり時刻に
+   サンプル間隔程度の誤差が乗り、1回ごとのばらつきが数 ms になる)
+2. 記録しながら、剛体を床反力計に**真上から落とす / 当てて止める**動作を数秒おきに 5〜10 回行う
+   (0.3 s 以内の連続した衝撃は跳ね返りとして 1 回にまとめる)
+3. Replay で読み込み → **Impact delay analysis** を開き、`MC (vertical)` に剛体の鉛直座標
+   (Motive 既定では `<剛体名>.Y`)、`Force` に `Force.N` / `Force.V` を選んで **Analyze**
+4. 衝撃ごとの `delay = 力の立ち上がり − MC の衝突時刻` と中央値・平均・標準偏差が出る。
+   時系列には検出時刻が縦線で表示される(`Marks`)
+5. **Apply to Live sync** で、記録時の設定に中央値を足した値を Live の `MC delay` / `Force delay`
+   に反映する(以後の記録に効く。値は控えておき、次回起動時は `--mc-delay-ms` などで指定)
+
+CLI でも同じ解析ができる(GUI は開かず JSON を標準出力に出して終了):
+```bat
+MotionForceAnalyzer.exe --impact impact01.csv --impact-mc Hammer.Y --impact-force Force.V
+```
+
+記録から CLI で行う例(剛体名 `Hammer`、30 秒間、1MS の FIFO):
+```bat
+MotionForceAnalyzer.exe --target rb:Hammer --gl7000-mode fifo --gl7000-sample 1MS ^
+  --record impact01.csv --autostart --duration 30
+MotionForceAnalyzer.exe --impact impact01.csv --impact-mc Hammer.Y --impact-force Force.V
+```
+出力の中央値を、次回以降の起動時に `--mc-delay-ms` / `--force-delay-ms` で渡す
+(中央値が正なら `--force-delay-ms` に足す。負なら `--mc-delay-ms` に回す)。
+
 ### ヘッドレス自動運転(CLI)
 ```bat
 MotionForceAnalyzer.exe --autostart --duration 60 --record trial01.csv ^
@@ -104,6 +144,7 @@ MotionForceAnalyzer.exe --autostart --duration 60 --record trial01.csv ^
 | `--calib K` `--zero-offset V0` | 力の校正 |
 | `--record path.csv` `--autostart` `--duration SEC` | 記録の自動開始と自動終了 |
 | `--status path.json` | 状態ファイル(既定 `status.json`、`""` で無効) |
+| `--impact CSV` `--impact-mc NAME` `--impact-force NAME` | 衝撃試験の CSV を解析して JSON を出力し終了(既定: 最初の `*.Y` と `Force.N`→`Force.V`) |
 
 ---
 
@@ -118,8 +159,10 @@ MotionForceAnalyzer.exe --autostart --duration 60 --record trial01.csv ^
 | GL7000 (FIFO) | `t0 + サンプル番号 × サンプル間隔`。`t0` は `:MEAS:OUTP:ACK?` の送受信時刻から得られる上限/下限を積み重ねて区間推定 | 約 ±0.5 ms(実機で確認)+ 本体内部の一定遅延 |
 | GL7000 (Poll) | 問い合わせの送信〜受信の中点 | サンプル間隔ぶん(10 ms)+ 取りこぼし/重複 |
 
-一定の残留遅延は、剛体を床反力計に当てる衝撃試験で「速度の符号反転」と「力の立ち上がり」の
-時刻差から求め、`MC delay` / `Force delay` に入力する。
+一定の残留遅延は、剛体を床反力計に当てる衝撃試験で「MC の衝突時刻」と「力の立ち上がり」の
+時刻差から求め、`MC delay` / `Force delay` に入力する(Replay の Impact delay analysis で自動計算できる)。
+MC の衝突時刻は、加速度(位置の2階差分)が最大の点の前後それぞれに直線を当てはめた交点とする
+(落下直線と停止/跳ね返り直線の交点。MC のサンプル間隔より細かく求まる)。
 
 X-Y / 統計では、2チャンネルが重なる区間に等間隔グリッド(既定 100 Hz)を張って線形補間した値を使う。
 `Max gap`(既定 0.1 s)より長い欠損はまたがない。

@@ -15,6 +15,7 @@
 #include "Recorder.h"
 #include "Player.h"
 #include "Sync.h"
+#include "ImpactAnalysis.h"
 
 static int g_fail = 0;
 #define CHECK(cond) do { if (!(cond)) { std::printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); ++g_fail; } } while (0)
@@ -139,11 +140,64 @@ static void testResample() {
     CHECK(n > 50);
 }
 
+// 衝撃試験の合成データ: 真の衝突時刻 tc に対し、MC は 120Hz で記録時刻が正しく、
+// 床反力は記録時刻が trueDelay だけ遅れている。推定した遅延が trueDelay に近いか。
+static ImpactResult runImpactCase(double forceHz, double trueDelay, int nImpacts) {
+    std::vector<double> tc;
+    for (int k = 0; k < nImpacts; ++k) tc.push_back(0.7 + k * 1.0137);   // サンプル位相を毎回ずらす
+    auto cycleTc = [&](double t) {
+        double best = tc[0];
+        for (double c : tc) if (std::fabs(t - c) < std::fabs(t - best)) best = c;
+        return best;
+    };
+    // 擬似ノイズ (再現性のため決定的)
+    unsigned s = 12345;
+    auto noise = [&]() { s = s * 1103515245u + 12345u; return ((s >> 16) & 0x7fff) / 32767.0 - 0.5; };
+
+    std::vector<double> tM, xM, tF, vF;
+    double end = tc.back() + 0.6;
+    for (int i = 0; i / 120.0 < end; ++i) {
+        double t = i / 120.0, c = cycleTc(t);
+        double x = (t < c) ? (c - t) * 1.0 : 0.0;          // 1 m/s で落下して床で停止
+        tM.push_back(t); xM.push_back(x + 1e-4 * noise());
+    }
+    for (int i = 0; i / forceHz < end; ++i) {
+        double t = i / forceHz, c = cycleTc(t), u = t - c, f = 0.0;
+        if (u >= 0.0) f = (u < 0.003) ? 500.0 * u / 0.003 : 20.0 + 480.0 * std::exp(-(u - 0.003) / 0.01);
+        tF.push_back(t + trueDelay); vF.push_back(f + 1.0 * noise());
+    }
+    return analyzeImpacts(tM, xM, tF, vF);
+}
+
+static void testImpact() {
+    std::printf("[analyzeImpacts]\n");
+    const double trueDelay = 0.012;
+    ImpactResult r = runImpactCase(1000.0, trueDelay, 8);
+    std::printf("  1kHz force: n=%d/%zu mean=%.2fms sd=%.2fms median=%.2fms\n",
+                r.nValid, r.events.size(), r.meanDelay * 1e3, r.sdDelay * 1e3, r.medianDelay * 1e3);
+    CHECK(r.events.size() == 8 && r.nValid == 8);
+    CHECK(std::fabs(r.meanDelay - trueDelay) < 0.001);
+    CHECK(r.sdDelay < 0.001);
+
+    // GL7000 の既定 100Hz: 力の立ち上がりはサンプル間隔 (10ms) 程度の誤差を持つ
+    r = runImpactCase(100.0, trueDelay, 8);
+    std::printf("  100Hz force: n=%d/%zu mean=%.2fms sd=%.2fms median=%.2fms\n",
+                r.nValid, r.events.size(), r.meanDelay * 1e3, r.sdDelay * 1e3, r.medianDelay * 1e3);
+    CHECK(r.events.size() == 8 && r.nValid == 8);
+    CHECK(std::fabs(r.meanDelay - trueDelay) < 0.010);
+
+    // 衝撃の無いデータ
+    std::vector<double> t{0, 0.01, 0.02, 0.03}, z{0, 0, 0, 0};
+    r = analyzeImpacts(t, z, t, z);
+    CHECK(r.nValid == 0 && !r.message.empty());
+}
+
 int main() {
     testReadSince();
     testRecordRoundTrip();
     testPlayerV1();
     testResample();
+    testImpact();
     std::printf(g_fail ? "%d FAILED\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -41,6 +41,7 @@ add_executable(MotionForceAnalyzer
     src/Player.cpp
     src/Metronome.cpp
     src/Sync.cpp
+    src/ImpactAnalysis.cpp
 )
 
 target_include_directories(MotionForceAnalyzer PRIVATE
@@ -96,6 +97,7 @@ add_executable(MotionForceAnalyzerTests
     src/Recorder.cpp
     src/Player.cpp
     src/Sync.cpp
+    src/ImpactAnalysis.cpp
 )
 target_include_directories(MotionForceAnalyzerTests PRIVATE src)
 if(MSVC)

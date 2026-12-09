@@ -56,7 +56,8 @@ motion_force_analyzer/
    ├ Metronome.h/.cpp     CPR用メトロノーム (別スレッドでクリック音)
    ├ Recorder.h/.cpp      CSV記録 (別スレッド、v2 イベント行形式)
    ├ Player.h/.cpp        CSV再生 (v1/v2 両対応)
-   └ Sync.h/.cpp          2チャンネルを共通時刻グリッドに線形補間
+   ├ Sync.h/.cpp          2チャンネルを共通時刻グリッドに線形補間
+   └ ImpactAnalysis.h/.cpp 衝撃試験から MC と床反力の残留遅延を推定
 ```
 
 Arduino (GIGA R1) による床反力入力は 2026-11 に廃止した(SerialSource とスケッチは削除。
@@ -135,15 +136,20 @@ Phase 2 で追加:
 - `status.json` に接続状況・記録状況・各チャンネル最新値・総サンプル数 (`sample_counts`)・
   GL7000 の取得方式と時刻の不確かさ・MC 遅延などを約5Hzで書き出す
   (Claude など外部プロセスから GUI の状態を確認するため)
-- 自己テスト `MotionForceAnalyzerTests` (記録→再生往復、v1 読込、補間)
+- 衝撃試験の遅延解析 (Replay の Impact delay analysis / CLI `--impact CSV [--impact-mc CH] [--impact-force CH]`):
+  力の onset (直前ベースライン + 10%×ピークの交差を線形補間) と、MC の衝突時刻
+  (2階差分が最大の点の前後 3 点ずつの直線の交点) の差を衝撃ごとに出し、中央値を
+  記録時の force_delay_ms に足して Live の MC/Force delay に反映できる (負なら MC 側へ回す)。
+  合成データで 1kHz の力なら誤差 ~0.2ms、100Hz (10MS) だと sd ~3ms・偏り ~-3ms →
+  衝撃試験は GL7000 を 1MS〜2MS で取るのが望ましい (FIFO がその速度で動くかは実機未確認)
+- 自己テスト `MotionForceAnalyzerTests` (記録→再生往復、v1 読込、補間、衝撃遅延推定)
 
 チャンネル: `<ターゲット名>.X/Y/Z` (MC), Force.V/N (床反力)
 
 ## 既知の制約 / 今後やりたいこと (Phase 2+)
 
 - 胸骨圧迫の評価指標(圧迫の深さ・テンポ・姿勢角度など)の算出
-- 衝撃試験(剛体を床反力計に当てる)から MC と床反力の残留遅延を求める解析をアプリ内で
-  行えるようにする(現状は手で求めて `MC delay` / `Force delay` に入力する)
+- 衝撃試験の遅延解析は実装済みだが、実機データでの検証は未了 (GL7000 を 1MS 等で FIFO 取得できるかも含む)
 - NatNet まわり(複数ターゲット・露光時刻補正・Local 座標警告)は Motive 実機での確認が未了
 - DataBus にチャンネル削除は無い。ターゲットを外してもチャンネルは残り、更新が止まるだけ
 

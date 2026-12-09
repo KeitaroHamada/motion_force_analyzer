@@ -33,6 +33,75 @@
 #include "Player.h"
 #include "Metronome.h"
 #include "Sync.h"
+#include "ImpactAnalysis.h"
+
+// ---- 衝撃試験解析のチャンネル既定値 ----
+// 力: Force.N があればそれ、なければ Force.V。MC: 最初の "*.Y"(Motive は Y 軸が鉛直)
+static int findPlayerChannel(const Player& p, const std::string& name) {
+    for (int c = 0; c < p.channelCount(); ++c) if (p.channelName(c) == name) return c;
+    return -1;
+}
+static int defaultImpactForceChannel(const Player& p) {
+    int c = findPlayerChannel(p, "Force.N");
+    return c >= 0 ? c : findPlayerChannel(p, "Force.V");
+}
+static int defaultImpactMcChannel(const Player& p) {
+    for (int c = 0; c < p.channelCount(); ++c) {
+        const std::string n = p.channelName(c);
+        if (n.size() > 2 && n.compare(n.size() - 2, 2, ".Y") == 0) return c;
+    }
+    return -1;
+}
+static double metaDouble(const Player& p, const char* key) {
+    auto it = p.metadata().find(key);
+    return it == p.metadata().end() ? 0.0 : std::atof(it->second.c_str());
+}
+
+// 記録時の遅延設定 (base) に推定遅延 d [s] を足した新しい設定。
+// 補正は「サンプル時刻から delay を引く」ので、床反力が d 遅れていれば force に d を足す。
+// 負になる場合は MC 側に回して両方 0 以上にする。
+static void suggestDelays(double baseMcMs, double baseForceMs, double dSec,
+                          double& newMcMs, double& newForceMs) {
+    newMcMs = baseMcMs;
+    newForceMs = baseForceMs + dSec * 1e3;
+    if (newForceMs < 0.0) { newMcMs -= newForceMs; newForceMs = 0.0; }
+}
+
+// --impact CSV: GUI を開かずに衝撃試験を解析して JSON を標準出力に出す
+static int runImpactCli(const std::string& path, const std::string& mcName,
+                        const std::string& forceName) {
+    Player p;
+    if (!p.load(path)) { std::fprintf(stderr, "cannot load %s\n", path.c_str()); return 1; }
+    int cm = mcName.empty()    ? defaultImpactMcChannel(p)    : findPlayerChannel(p, mcName);
+    int cf = forceName.empty() ? defaultImpactForceChannel(p) : findPlayerChannel(p, forceName);
+    if (cm < 0 || cf < 0) {
+        std::fprintf(stderr, "channel not found (mc=%s force=%s)\n",
+                     cm < 0 ? (mcName.empty() ? "*.Y" : mcName.c_str()) : "ok",
+                     cf < 0 ? (forceName.empty() ? "Force.N/V" : forceName.c_str()) : "ok");
+        return 1;
+    }
+    ImpactResult r = analyzeImpacts(p.channelTimes(cm), p.channelValues(cm),
+                                    p.channelTimes(cf), p.channelValues(cf));
+    double baseMc = metaDouble(p, "mc_delay_ms"), baseF = metaDouble(p, "force_delay_ms");
+    double sugMc = baseMc, sugF = baseF;
+    if (r.nValid > 0) suggestDelays(baseMc, baseF, r.medianDelay, sugMc, sugF);
+    std::printf("{\n  \"file\": \"%s\",\n  \"mc_channel\": \"%s\",\n  \"force_channel\": \"%s\",\n",
+                path.c_str(), p.channelName(cm).c_str(), p.channelName(cf).c_str());
+    std::printf("  \"message\": \"%s\",\n  \"events\": [\n", r.message.c_str());
+    for (size_t i = 0; i < r.events.size(); ++i) {
+        const ImpactEvent& e = r.events[i];
+        std::printf("    {\"t_force\": %.6f, \"t_mc\": %.6f, \"mc_ok\": %s, \"delay_ms\": %.3f, \"peak\": %.4f, \"note\": \"%s\"}%s\n",
+                    e.tForce, e.tMc, e.mcOk ? "true" : "false", e.delay * 1e3, e.forcePeak,
+                    e.note.c_str(), i + 1 < r.events.size() ? "," : "");
+    }
+    std::printf("  ],\n  \"n_valid\": %d,\n  \"mean_delay_ms\": %.3f,\n  \"sd_delay_ms\": %.3f,\n"
+                "  \"median_delay_ms\": %.3f,\n  \"recorded_mc_delay_ms\": %.3f,\n"
+                "  \"recorded_force_delay_ms\": %.3f,\n  \"suggested_mc_delay_ms\": %.3f,\n"
+                "  \"suggested_force_delay_ms\": %.3f\n}\n",
+                r.nValid, r.meanDelay * 1e3, r.sdDelay * 1e3, r.medianDelay * 1e3,
+                baseMc, baseF, sugMc, sugF);
+    return r.nValid > 0 ? 0 : 2;
+}
 
 // ---- 統計ユーティリティ ----
 struct Stats {
@@ -98,6 +167,9 @@ struct CliArgs {
     bool        noExposureTime = false; // --no-exposure-time (MC を受信時刻で記録)
     double      mcDelayMs = 0.0;     // --mc-delay-ms  (MC の残留遅延補正 [ms])
     double      forceDelayMs = 0.0;  // --force-delay-ms (床反力の残留遅延補正 [ms])
+    std::string impact;              // --impact CSV (衝撃試験を解析して終了)
+    std::string impactMc;            // --impact-mc NAME   (既定: 最初の *.Y)
+    std::string impactForce;         // --impact-force NAME (既定: Force.N → Force.V)
 };
 
 static CliArgs parseArgs(int argc, char** argv) {
@@ -132,6 +204,9 @@ static CliArgs parseArgs(int argc, char** argv) {
         else if (s == "--no-exposure-time") a.noExposureTime = true;
         else if (s == "--mc-delay-ms")    a.mcDelayMs = std::atof(val("0").c_str());
         else if (s == "--force-delay-ms") a.forceDelayMs = std::atof(val("0").c_str());
+        else if (s == "--impact")         a.impact = val("");
+        else if (s == "--impact-mc")      a.impactMc = val("");
+        else if (s == "--impact-force")   a.impactForce = val("");
     }
     if (a.trackSet) {
         a.targets.push_back(a.track == 0
@@ -143,6 +218,7 @@ static CliArgs parseArgs(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     CliArgs cli = parseArgs(argc, argv);
+    if (!cli.impact.empty()) return runImpactCli(cli.impact, cli.impactMc, cli.impactForce);
     // ---- GLFW / OpenGL 初期化 ----
     if (!glfwInit()) { std::fprintf(stderr, "glfwInit failed\n"); return 1; }
     const char* glsl_version = "#version 130";
@@ -246,6 +322,15 @@ int main(int argc, char** argv) {
     double xySyncHz = 100.0;   // X-Y / 相関を計算する共通時刻グリッドの周波数
     double xyMaxGap = 0.1;     // 補間でまたいでよい最大のサンプル間隔 [s]
     std::vector<double> xyT, xs, ys;
+
+    // 衝撃試験の遅延解析 (Replay)
+    int          impMcCh = -1, impForceCh = -1;
+    ImpactParams impParams;
+    ImpactResult impResult;
+    bool         impHave = false;       // impResult が今のファイルの結果か
+    bool         impShowMarks = true;   // 時系列に検出時刻の縦線を出す
+    std::string  impMsg;
+    std::vector<double> impMarkF, impMarkM;
 
     // 時系列プロットのY軸レンジ (GL7000等、電圧チャンネルの振れ幅に合わせて固定したい場合用)
     bool   fixedYRange = true;
@@ -676,6 +761,10 @@ int main(int argc, char** argv) {
                     // XY 既定チャンネル: 最初の2つ
                     xyChX = player.channelCount() > 0 ? 0 : -1;
                     xyChY = player.channelCount() > 1 ? 1 : -1;
+                    impMcCh    = defaultImpactMcChannel(player);
+                    impForceCh = defaultImpactForceChannel(player);
+                    impHave = false; impMsg.clear();
+                    impMarkF.clear(); impMarkM.clear();
                 }
             }
             if (player.loaded()) {
@@ -701,6 +790,121 @@ int main(int argc, char** argv) {
                 float pp = (float)playPos;
                 if (ImGui::SliderFloat("Seek", &pp, 0.0f, (float)player.duration(), "%.2f s"))
                     playPos = pp;
+
+                // ---- 衝撃試験の遅延解析 ----
+                // 剛体を床反力計に当てた記録から、MC の衝突時刻と床反力の立ち上がり時刻の
+                // ずれ (= 残留遅延) を求め、Live の MC delay / Force delay に反映する。
+                if (ImGui::CollapsingHeader("Impact delay analysis")) {
+                    const int nc = player.channelCount();
+                    auto chCombo = [&](const char* label, int& sel) {
+                        ImGui::SetNextItemWidth(180);
+                        if (ImGui::BeginCombo(label, sel >= 0 ? player.channelName(sel).c_str() : "(select)")) {
+                            for (int c = 0; c < nc; ++c)
+                                if (ImGui::Selectable(player.channelName(c).c_str(), c == sel)) sel = c;
+                            ImGui::EndCombo();
+                        }
+                    };
+                    chCombo("MC (vertical)", impMcCh);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("当てる剛体の鉛直座標 (Motive 既定は Y が上)");
+                    ImGui::SameLine();
+                    chCombo("Force", impForceCh);
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(impMcCh < 0 || impForceCh < 0);
+                    if (ImGui::Button("Analyze")) {
+                        impResult = analyzeImpacts(player.channelTimes(impMcCh), player.channelValues(impMcCh),
+                                                   player.channelTimes(impForceCh), player.channelValues(impForceCh),
+                                                   impParams);
+                        impHave = true; impMsg.clear();
+                        impMarkF.clear(); impMarkM.clear();
+                        for (const ImpactEvent& e : impResult.events) {
+                            impMarkF.push_back(e.tForce);
+                            if (e.mcOk) impMarkM.push_back(e.tMc);
+                        }
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    ImGui::Checkbox("Marks", &impShowMarks);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("時系列に検出時刻を縦線で表示 (impact F: 力の立ち上がり / impact MC: 衝突)");
+
+                    if (ImGui::TreeNode("Parameters")) {
+                        ImGui::SetNextItemWidth(90);
+                        ImGui::InputDouble("Detect frac", &impParams.detectFrac, 0, 0, "%.2f");
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("衝撃の検出しきい値 (全体の最大値に対する割合)");
+                        ImGui::SameLine(); ImGui::SetNextItemWidth(90);
+                        ImGui::InputDouble("Onset frac", &impParams.onsetFrac, 0, 0, "%.2f");
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("立ち上がり時刻とするレベル (各衝撃のピークに対する割合)");
+                        ImGui::SameLine(); ImGui::SetNextItemWidth(90);
+                        ImGui::InputDouble("Min sep [s]", &impParams.minSepSec, 0, 0, "%.2f");
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("これより近い衝撃は1回にまとめる (跳ね返り)");
+                        ImGui::SetNextItemWidth(90);
+                        ImGui::InputDouble("Search [s]", &impParams.searchSec, 0, 0, "%.3f");
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("力の立ち上がり ± この範囲で MC の衝突点を探す");
+                        ImGui::SameLine(); ImGui::SetNextItemWidth(90);
+                        ImGui::InputInt("Fit points", &impParams.fitPoints);
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("衝突点の前後それぞれで直線を当てはめる MC の点数");
+                        impParams.detectFrac = std::clamp(impParams.detectFrac, 0.01, 0.99);
+                        impParams.onsetFrac  = std::clamp(impParams.onsetFrac, 0.01, 0.99);
+                        impParams.minSepSec  = std::max(impParams.minSepSec, 0.0);
+                        impParams.searchSec  = std::max(impParams.searchSec, 0.005);
+                        impParams.fitPoints  = std::clamp(impParams.fitPoints, 2, 20);
+                        ImGui::TreePop();
+                    }
+
+                    if (impHave) {
+                        const ImpactResult& r = impResult;
+                        if (!r.message.empty())
+                            ImGui::TextColored(ImVec4(1,0.4f,0.4f,1), "%s", r.message.c_str());
+                        if (r.nValid > 0) {
+                            ImGui::Text("delay (force - MC): median %.2f ms   mean %.2f ms   sd %.2f ms   (n=%d / %zu impacts)",
+                                        r.medianDelay * 1e3, r.meanDelay * 1e3, r.sdDelay * 1e3,
+                                        r.nValid, r.events.size());
+                            const double baseMc = metaDouble(player, "mc_delay_ms");
+                            const double baseF  = metaDouble(player, "force_delay_ms");
+                            double sugMc, sugF;
+                            suggestDelays(baseMc, baseF, r.medianDelay, sugMc, sugF);
+                            ImGui::TextDisabled("recorded with MC delay %.2f / Force delay %.2f ms  ->  suggested MC %.2f / Force %.2f ms",
+                                                baseMc, baseF, sugMc, sugF);
+                            ImGui::BeginDisabled(recorder.recording());
+                            if (ImGui::Button("Apply to Live sync")) {
+                                mcDelayMs = sugMc; forceDelayMs = sugF;
+                                char buf[128];
+                                std::snprintf(buf, sizeof(buf), "Applied: MC delay %.2f ms, Force delay %.2f ms",
+                                              mcDelayMs, forceDelayMs);
+                                impMsg = buf;
+                            }
+                            ImGui::EndDisabled();
+                            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                                ImGui::SetTooltip("中央値を Live の Sync 設定 (MC delay / Force delay) に反映する");
+                            if (!impMsg.empty()) { ImGui::SameLine(); ImGui::TextDisabled("%s", impMsg.c_str()); }
+                        }
+                        if (!r.events.empty() &&
+                            ImGui::BeginTable("impacts", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                              ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit,
+                                              ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 7))) {
+                            ImGui::TableSetupScrollFreeze(0, 1);
+                            ImGui::TableSetupColumn("#");
+                            ImGui::TableSetupColumn("t force [s]");
+                            ImGui::TableSetupColumn("t MC [s]");
+                            ImGui::TableSetupColumn("delay [ms]");
+                            ImGui::TableSetupColumn("peak");
+                            ImGui::TableSetupColumn("note", ImGuiTableColumnFlags_WidthStretch);
+                            ImGui::TableHeadersRow();
+                            for (size_t i = 0; i < r.events.size(); ++i) {
+                                const ImpactEvent& e = r.events[i];
+                                ImGui::TableNextRow();
+                                ImGui::TableNextColumn(); ImGui::Text("%zu", i + 1);
+                                ImGui::TableNextColumn(); ImGui::Text("%.4f", e.tForce);
+                                ImGui::TableNextColumn(); if (e.mcOk) ImGui::Text("%.4f", e.tMc); else ImGui::TextDisabled("-");
+                                ImGui::TableNextColumn(); if (e.mcOk) ImGui::Text("%.2f", e.delay * 1e3); else ImGui::TextDisabled("-");
+                                ImGui::TableNextColumn(); ImGui::Text("%.4g", e.forcePeak);
+                                ImGui::TableNextColumn(); ImGui::TextUnformatted(e.note.c_str());
+                            }
+                            ImGui::EndTable();
+                        }
+                    }
+                }
             }
         }
 
@@ -774,6 +978,10 @@ int main(int argc, char** argv) {
                 // 再生位置の縦線
                 double xline = playPos;
                 ImPlot::PlotInfLines("##pos", &xline, 1);
+                if (impHave && impShowMarks) {
+                    if (!impMarkF.empty()) ImPlot::PlotInfLines("impact F", impMarkF.data(), (int)impMarkF.size());
+                    if (!impMarkM.empty()) ImPlot::PlotInfLines("impact MC", impMarkM.data(), (int)impMarkM.size());
+                }
             }
             ImPlot::EndPlot();
         }
