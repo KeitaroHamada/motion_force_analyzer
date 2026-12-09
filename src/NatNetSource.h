@@ -47,6 +47,11 @@ public:
                const std::string& localAddr  = "127.0.0.1");
     void stop();
     bool connected() const { return connected_.load(); }
+    // 接続方式 ("multicast" / "unicast"、未接続なら "")。Motive の Transmission Type に合わせて
+    // Multicast → Unicast の順に試す。UI スレッドからのみ呼ぶ
+    const std::string& connectionType() const { return connType_; }
+    // 直近の接続失敗の内容 (成功したら空)。UI スレッドからのみ呼ぶ
+    const std::string& lastError() const { return lastError_; }
 
     // ---- アセット構成 ----
     bool refreshAssets();                        // Motive に問い合わせ直す(UI スレッドから)
@@ -68,6 +73,11 @@ public:
     void setTimeOffset(double sec)  { timeOffset_.store(sec); }
     // 露光中央 → 受信までの遅延 [s] (指数移動平均)。未取得なら負
     double latencySeconds() const   { return latencyEma_.load(); }
+    // 受信したフレーム数 / うち露光中央時刻で補正できた数 / 露光時刻が無く
+    // カメラデータ受信時刻で代用した数 (診断用)
+    uint64_t framesReceived() const { return frames_.load(); }
+    uint64_t framesWithExposureTime() const { return framesExposure_.load(); }
+    uint64_t framesWithCameraRecvTime() const { return framesCameraRecv_.load(); }
 
     // ---- ターゲット ----
     // 追加に成功したら true。同じ対象が登録済みなら false。
@@ -90,6 +100,8 @@ private:
     DataBus&          bus_;
     NatNetClient*     client_ = nullptr;
     std::atomic<bool> connected_{false};
+    std::string       connType_;
+    std::string       lastError_;
 
     mutable std::mutex     assetsMtx_;
     std::vector<AssetInfo> assets_;
@@ -100,6 +112,9 @@ private:
     std::atomic<bool>      useExposureTime_{true};
     std::atomic<double>    timeOffset_{0.0};
     std::atomic<double>    latencyEma_{-1.0};
+    std::atomic<uint64_t>  frames_{0};
+    std::atomic<uint64_t>  framesExposure_{0};
+    std::atomic<uint64_t>  framesCameraRecv_{0};
 
     mutable std::mutex     targetsMtx_;
     std::vector<Target>    targets_;

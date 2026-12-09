@@ -6,6 +6,7 @@
 #include <NatNetCAPI.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cctype>
 
@@ -47,6 +48,8 @@ bool NatNetSource::start(const std::string& serverAddr, const std::string& local
     client_ = new NatNetClient();
     client_->SetFrameReceivedCallback(&NatNetSource::onFrameStatic, this);
 
+    // Motive の Streaming 設定 (Transmission Type) が Multicast か Unicast かで
+    // 接続方式を合わせる必要があるので、SDK の MinimalClient と同様に両方試す
     sNatNetClientConnectParams params;
     params.connectionType   = ConnectionType_Multicast;
     params.serverAddress    = serverAddr.c_str();
@@ -54,12 +57,27 @@ bool NatNetSource::start(const std::string& serverAddr, const std::string& local
     params.multicastAddress = nullptr;
 
     ErrorCode ec = client_->Connect(params);
+    connType_ = "multicast";
     if (ec != ErrorCode_OK) {
-        delete client_;
-        client_ = nullptr;
-        connected_.store(false);
-        return false;
+        ErrorCode ecMulti = ec;
+        client_->Disconnect();
+        params.connectionType = ConnectionType_Unicast;
+        ec = client_->Connect(params);
+        connType_ = "unicast";
+        if (ec != ErrorCode_OK) {
+            client_->Disconnect();
+            delete client_;
+            client_ = nullptr;
+            connected_.store(false);
+            connType_.clear();
+            lastError_ = "NatNet connect failed (multicast err " + std::to_string((int)ecMulti) +
+                         ", unicast err " + std::to_string((int)ec) +
+                         "). Motive の Streaming が ON か、Local Interface が " + serverAddr + " か確認";
+            std::fprintf(stderr, "%s\n", lastError_.c_str());
+            return false;
+        }
     }
+    lastError_.clear();
     connected_.store(true);
     latencyEma_.store(-1.0);
     refreshAssets();
@@ -73,6 +91,7 @@ void NatNetSource::stop() {
         client_ = nullptr;
     }
     connected_.store(false);
+    connType_.clear();
 }
 
 // ------------------------------------------------------------
@@ -251,19 +270,36 @@ void NatNetSource::onFrameStatic(sFrameOfMocapData* data, void* user) {
 void NatNetSource::onFrame(sFrameOfMocapData* data) {
     if (!data) return;
     double now = NowSeconds();
+    frames_.fetch_add(1);
 
     // ---- サンプル時刻 = カメラ露光の中央時刻 ----
     // CameraMidExposureTimestamp はホスト(Motive PC)の QPC tick。Motive と本アプリは同一 PC
     // なので SecondsSinceHostTimestamp() で「露光から今まで何秒経ったか」が正確に分かる。
     // 受信時刻からそれを引けば、ネットワーク/処理遅延を除いた計測時刻になる。
+    // 実機 (Motive 3.1.0 Beta 1) では CameraMidExposureTimestamp が 0 で届くことがあったので、
+    // その場合は CameraDataReceivedTimestamp (Motive がカメラのデータを受け取った時刻) で代用する。
+    // 露光中央との差 (カメラ内処理・転送の数 ms、ほぼ一定) は衝撃試験の MC delay で補正する。
     double tSample = now;
-    if (client_ && data->CameraMidExposureTimestamp != 0) {
-        double lat = client_->SecondsSinceHostTimestamp(data->CameraMidExposureTimestamp);
-        if (lat >= 0.0 && lat < 0.5) {   // 異常値(別PC/未対応 Motive 等)は無視
-            double prev = latencyEma_.load();
-            latencyEma_.store(prev < 0.0 ? lat : prev * 0.95 + lat * 0.05);
-            if (useExposureTime_.load()) tSample = now - lat;
-        }
+    auto latencyOf = [&](uint64_t hostTs, double* out) {
+        if (!client_ || hostTs == 0) return false;
+        double lat = client_->SecondsSinceHostTimestamp(hostTs);
+        if (lat < 0.0 || lat >= 0.5) return false;   // 異常値(別PC/未対応 Motive 等)は無視
+        *out = lat;
+        return true;
+    };
+    double lat = 0.0;
+    bool   haveLat = false;
+    if (latencyOf(data->CameraMidExposureTimestamp, &lat)) {
+        framesExposure_.fetch_add(1);
+        haveLat = true;
+    } else if (latencyOf(data->CameraDataReceivedTimestamp, &lat)) {
+        framesCameraRecv_.fetch_add(1);
+        haveLat = true;
+    }
+    if (haveLat) {
+        double prev = latencyEma_.load();
+        latencyEma_.store(prev < 0.0 ? lat : prev * 0.95 + lat * 0.05);
+        if (useExposureTime_.load()) tSample = now - lat;
     }
     tSample -= timeOffset_.load();
 

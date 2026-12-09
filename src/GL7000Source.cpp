@@ -6,6 +6,7 @@
 #include <cstring>
 #include <cctype>
 #include <algorithm>
+#include <cmath>
 
 // gtcusbr.dll の関数シグネチャ (GL7000_SDK/USB/gtcusbr.h より、64bit 版に
 // import lib が無いため typedef + GetProcAddress で解決する)
@@ -292,6 +293,101 @@ bool GL7000Source::start(const std::string& channel, const std::string& range,
     running_.store(true);
     thread_ = std::thread(use == Mode::Fifo ? &GL7000Source::fifoLoop : &GL7000Source::pollLoop, this);
     return true;
+}
+
+// ------------------------------------------------------------
+// 配線確認用スキャン (全アナログチャンネルを読む)
+// ------------------------------------------------------------
+bool GL7000Source::scanChannels(const std::string& range, const std::string& sampleInterval,
+                                double seconds, double binSec, std::vector<ScanResult>& out) {
+    out.clear();
+    if (running_.load()) { setError("scan: 取得中は実行できません"); return false; }
+    if (!loadDll()) return false;
+    HANDLE h = g_OpenDevice();
+    if (h == INVALID_HANDLE_VALUE || h == nullptr) {
+        setError("GL7000 が見つかりません(USB接続/ドライバを確認してください)");
+        return false;
+    }
+    device_ = h;
+    auto finish = [&](bool ok) {
+        sendCommand(":MEAS:STOP");
+        g_CloseDevice((HANDLE)device_);
+        device_ = nullptr;
+        return ok;
+    };
+
+    sendCommand("*CLS");
+    sendQuery("*IDN?", idn_);
+    std::string infoResp;
+    int totalCh = 0;
+    if (sendQuery(":INFO:CH?", infoResp)) {
+        size_t sp = infoResp.find(' ');
+        if (sp != std::string::npos) totalCh = std::atoi(infoResp.c_str() + sp + 1);
+    }
+    if (totalCh <= 0) { setError("scan: :INFO:CH? からチャンネル数を取得できません: " + infoResp); return finish(false); }
+
+    fullScaleV_ = parseRangeVolts(range);
+    dtSec_ = parseIntervalSec(sampleInterval);
+    if (fullScaleV_ <= 0.0 || dtSec_ < 1e-3) { setError("scan: レンジ/サンプル間隔を解釈できません"); return finish(false); }
+
+    // 全チャンネルを ON。fw 2.20 で通ることを確認済みのユニット-CH 形式で指定する
+    out.resize(totalCh);
+    for (int i = 1; i <= totalCh; ++i) {
+        std::string ch = "CH" + std::to_string((i - 1) / 10 + 1) + "-" + std::to_string((i - 1) % 10 + 1);
+        out[i - 1].name = ch;
+        sendCommand(":AMP:" + ch + ":INP DC");
+        sendCommand(":AMP:" + ch + ":RANG " + range);
+    }
+    sendCommand(":DATA:SAMP " + sampleInterval);
+    sendCommand(":MEAS:START");
+
+    std::string rec;
+    if (!sendQuery(":MEAS:OUTP:REC?", rec)) { setError("scan: :MEAS:OUTP:REC? に応答がありません"); return finish(false); }
+    std::vector<long long> nums = parseNumbers(rec);
+    if (nums.empty() || nums[0] < totalCh * 2) { setError("scan: レコード長を解釈できません: " + rec); return finish(false); }
+    recordBytes_ = (size_t)nums[0];
+    std::vector<unsigned char> blk;
+    if (!sendCommand(":MEAS:OUTP:CLR?") || !readBinaryBlock(blk)) { setError("scan: CLR? 失敗"); return finish(false); }
+
+    const size_t nBins = (size_t)std::max(1.0, std::ceil(seconds / binSec));
+    std::vector<std::vector<double>> binSum(totalCh, std::vector<double>(nBins, 0.0));
+    std::vector<std::vector<size_t>> binCnt(totalCh, std::vector<size_t>(nBins, 0));
+    std::vector<double> sum(totalCh, 0.0);
+    for (auto& r : out) { r.vmin = 1e300; r.vmax = -1e300; }
+
+    unsigned long long k = 0;
+    const unsigned long long kEnd = (unsigned long long)(seconds / dtSec_);
+    while (k < kEnd) {
+        if (!sendCommand(":MEAS:OUTP:ACK?") || !readBinaryBlock(blk)) { setError("scan: ACK? 失敗"); return finish(false); }
+        if (blk.size() % recordBytes_ != 0) { setError("scan: レコード長が不正"); return finish(false); }
+        size_t n = blk.size() / recordBytes_;
+        for (size_t j = 0; j < n && k < kEnd; ++j, ++k) {
+            size_t bin = std::min(nBins - 1, (size_t)((double)k * dtSec_ / binSec));
+            const unsigned char* r0 = blk.data() + j * recordBytes_;
+            for (int c = 0; c < totalCh; ++c) {
+                int16_t raw = (int16_t)(((uint16_t)r0[c * 2] << 8) | r0[c * 2 + 1]);
+                if (raw > 30000 || raw < -30000) continue;   // OFF / オーバーレンジ
+                double v = (double)raw / 20000.0 * fullScaleV_;
+                ScanResult& s = out[c];
+                s.vmin = std::min(s.vmin, v);
+                s.vmax = std::max(s.vmax, v);
+                sum[c] += v;
+                ++s.n;
+                binSum[c][bin] += v;
+                ++binCnt[c][bin];
+            }
+        }
+        if (n == 0) Sleep(5);
+    }
+    for (int c = 0; c < totalCh; ++c) {
+        ScanResult& s = out[c];
+        if (s.n == 0) { s.vmin = s.vmax = 0.0; }
+        s.mean = s.n ? sum[c] / (double)s.n : 0.0;
+        s.binMean.resize(nBins);
+        for (size_t b = 0; b < nBins; ++b)
+            s.binMean[b] = binCnt[c][b] ? binSum[c][b] / (double)binCnt[c][b] : 0.0;
+    }
+    return finish(true);
 }
 
 void GL7000Source::stop() {

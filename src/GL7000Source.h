@@ -61,6 +61,19 @@ public:
     int chVolt  = -1;   // Force.V
     int chForce = -1;   // Force.N
 
+    // ---- 配線確認用のチャンネルスキャン (CLI --gl7000-scan) ----
+    // 全アナログチャンネルを DC / range で ON にし、seconds 秒間 FIFO で全チャンネルを読む。
+    // 床反力計を押しながら実行し、動いたチャンネルから配線先を特定する。
+    // 終了後は計測を止める (チャンネルは ON のまま。通常の start() で対象以外は OFF に戻る)。
+    struct ScanResult {
+        std::string name;                 // "CH2-3"
+        double vmin = 0, vmax = 0, mean = 0;
+        size_t n = 0;                     // 有効サンプル数 (OFF / オーバーレンジは除外)
+        std::vector<double> binMean;      // binSec ごとの平均 (タイムライン)
+    };
+    bool scanChannels(const std::string& range, const std::string& sampleInterval,
+                      double seconds, double binSec, std::vector<ScanResult>& out);
+
 private:
     bool loadDll();
     bool rawWrite(const std::string& s);

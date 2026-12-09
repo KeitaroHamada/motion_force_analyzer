@@ -69,7 +69,8 @@ ctest --test-dir build -C Release
 ## 使い方
 
 ### Live(測定)
-1. Motive 起動、トラッキング、Streaming ON(Multicast, 127.0.0.1)
+1. Motive 起動、トラッキング、Streaming ON(Local Interface `127.0.0.1`。Transmission Type は
+   Multicast / Unicast どちらでもよい: アプリが Multicast → Unicast の順に試す)
    - **Skeleton Coordinates は Global にする**(Local だと手首などが親ボーン基準の座標になる。
      Local らしいと検出した場合はアプリが警告を出す)
 2. GL7000 を USB 接続
@@ -100,10 +101,10 @@ ctest --test-dir build -C Release
   フレームレート・露光・フィルタ等の処理設定 / PC・ケーブル・アンプなど機材の組み合わせ
 - (任意) 実験日の最初に数回叩き、値が大きく変わっていないか確認する
 
-**事前確認**: GL7000 が 1MS〜2MS で FIFO 取得できるか(実機未確認)。`status.json` の
+**事前確認**: GL7000 が 1MS〜2MS で FIFO 取得できるか。2026-12-09 に実機 (fw 2.20、1ch) で
+1MS / 2MS とも 15 秒間 FIFO のまま・overflow 0・欠損 0 を確認済み。構成を変えたら `status.json` の
 `gl7000_mode` が `fifo` のままで、`gl7000_overflows` が増えず、`sample_counts` の Force が
-サンプル間隔どおりに増えていれば OK。
-Poll にフォールバックする場合はサンプル間隔を粗くして再確認する。
+サンプル間隔どおりに増えるかを見る。Poll にフォールバックする場合はサンプル間隔を粗くして再確認する。
 
 **手順**:
 1. 当てる物(マーカーを付けた剛体)を Add target し、Force は FIFO で接続する。
@@ -142,15 +143,87 @@ MotionForceAnalyzer.exe --autostart --duration 60 --record trial01.csv ^
 |---|---|
 | `--target SPEC` | 追跡ターゲット(複数可)。`rb:<剛体名\|ID>` / `sk:<スケルトン名\|ID>:<ボーン名\|ID>`(`@N` で配列 index) |
 | `--track` `--id` `--bone` | 旧形式(1ターゲット)。`--target` に変換される |
-| `--gl7000-channel` `--gl7000-range` `--gl7000-sample` | GL7000 設定(既定 `CH2-3` / `1V` / `10MS`) |
+| `--gl7000-channel` `--gl7000-range` `--gl7000-sample` | GL7000 設定(既定 `CH2-3` / `2V` / `10MS`) |
 | `--gl7000-mode fifo\|poll` | GL7000 の取得方式(既定 fifo) |
+| `--gl7000-scan SEC` | 配線確認: 全アナログチャンネルを ON にして SEC 秒読み、振れ幅の大きい順とタイムラインを表示して終了 |
 | `--no-exposure-time` | MC を受信時刻で記録する(露光時刻補正を無効化) |
-| `--mc-delay-ms` `--force-delay-ms` | 残留遅延補正 [ms] |
+| `--mc-delay-ms` `--force-delay-ms` | 残留遅延補正 [ms](既定 MC 7.5 / Force 0。2026-12-09 の衝撃試験の結果) |
 | `--display-delay-ms MS` | Live 表示の遅延 [ms](既定 200。表示のみで記録には影響しない) |
 | `--calib K` `--zero-offset V0` | 力の校正 |
 | `--record path.csv` `--autostart` `--duration SEC` | 記録の自動開始と自動終了 |
 | `--status path.json` | 状態ファイル(既定 `status.json`、`""` で無効) |
 | `--impact CSV` `--impact-mc NAME` `--impact-force NAME` | 衝撃試験の CSV を解析して JSON を出力し終了(既定: 最初の `*.Y` と `Force.N`→`Force.V`) |
+
+---
+
+## 実機テスト手順
+
+単体確認 → 組み合わせ → 衝撃試験 → 胸骨圧迫の試し記録 の順に進める。所要 1〜2 時間。
+状態は GUI のほか `status.json`(約 5Hz で更新)でも確認できる。
+
+### 0. 事前準備
+1. `git pull` → ビルド → `MotionForceAnalyzerTests` が `ALL PASSED` になること
+2. 配線: 床反力計 → GL7000 **Analog Unit2 CH3 (`CH2-3`)**、GL7000 → PC (USB)。Motive は同じ PC で起動
+3. 用意するもの: 衝撃試験用の「当てる物」(硬い棒・ブロックにマーカー 3 個以上、Motive で剛体登録)、
+   校正用の既知の重り(あれば)
+
+### 1. GL7000 単体
+1. Live モード → `Channel=CH2-3` / `Range=2V` / `Sample=10MS` / `Mode=FIFO` → **Connect GL7000**
+   - `GL7000 が見つかりません` → USB のほか、**GL-Connection など他のソフトが GL7000 を開いていないか**
+     (同時に 1 つのソフトしか開けない)
+   - 押しても `Force.V` が動かない → 床反力計のケーブルが GL7000 に挿さっているか。どのチャンネルに
+     つながっているか分からなければ `MotionForceAnalyzer.exe --gl7000-scan 90` を実行し、その間に
+     床反力計ごとに押す回数を変えて押す(1 枚目 1 回、2 枚目 2 回…)と、動いたチャンネルとタイムラインが出る
+2. 確認:
+   - `GL7000: OK [FIFO]` (`[Poll]` なら FIFO 準備に失敗してフォールバックしている)
+   - `timing ±x ms` が 0.5 ms 前後、`overflow` が出ない
+   - 無負荷で `Force.V` がほぼ 0 V、手で押すと上がる(最大約 0.6 V)
+3. 細かいサンプル間隔: Disconnect → `Sample` を `2MS` / `1MS` にして 30 秒ほど流し、`[FIFO]` のまま
+   `overflow` が出ないこと(2026-12-09 に 1MS / 2MS とも確認済み)
+
+### 2. Motive / NatNet 単体
+1. Motive: Streaming ON、Local Interface `127.0.0.1`、Rigid Bodies / Skeletons の配信 ON、
+   **Skeleton Coordinates = Global**。カメラが Live で動いていること
+2. **Connect NatNet** → `NatNet: OK [multicast]` か `[unicast]`。失敗時は赤字のエラーを確認
+3. アセット・ボーンを選んで **Add target**。確認:
+   - `<名前>.X/Y/Z` が出て、物を動かすと値が変わる(トラッキングされていないとサンプルが来ない)
+   - Local 座標の警告が出ない
+   - `MC latency x ms (mid-exposure)` が出る。`(camera recv)` なら Motive が露光中央時刻を
+     送っていないので、カメラデータ受信時刻で代用している(衝撃試験の MC delay で補正される)
+   - 物を持ち上げると `.Y` が増える(Motive 既定は Y が上)
+
+### 3. 力の校正(できれば)
+1. 無負荷で **Zero**(直近 0.5 秒の平均が `V0` に入る)
+2. 既知の重りを載せ、`k = 重さ[N] / (Force.V − V0)` を `k [N/V]` に入れる → `Force.N` が出る
+3. `k` と `V0` を控える(次回は `--calib` / `--zero-offset`)
+
+### 4. 表示遅延
+1. GL7000 (10MS) と NatNet を両方つなぐ
+2. `Display delay` 横の `lag max` がオレンジにならないこと(200 ms で足りるか)と、どのチャンネルが
+   最大かを見る。GL7000 を 1MS / 2MS にしたときも見る
+3. マーカー付きの物で床反力計を軽く叩き、力の立ち上がりと MC の `.Y` の変化が時系列上でそろって見えるか
+
+### 5. 衝撃試験(遅延の校正)
+上の「衝撃試験による残留遅延の測定」の手順で行う。要点:
+1. `Sample=1MS`、`MC delay` / `Force delay` は 0、当てる物の剛体を Add target
+2. 記録しながら、数秒おきに 10〜20 回、床反力計に真上から落とす / 当てて止める
+3. Replay → Impact delay analysis → Analyze。`n` が叩いた回数とほぼ同じ、`sd` が 1〜2 ms 以下、
+   `Marks` の縦線が衝撃の位置に出ていること
+4. **Apply to Live sync** → `MC delay` / `Force delay` を控える
+5. (検証) 遅延を入れた状態でもう一度記録・解析し、中央値が ≈ 0 ms になれば OK
+
+### 6. 胸骨圧迫の試し記録
+1. 計測条件どおりに床反力計と圧迫対象を設置。手首・肘・肩など見たいボーンを Add target
+2. 本番の `Sample`、手順 3 の校正値、手順 5 の遅延を入れる
+3. **Start Metronome** (110 BPM) → **Start Rec** で 30 秒ほど圧迫 → **Stop Rec**
+4. Live / Replay で X-Y(手の `.Y` と `Force.N`)が毎回似たループを描くか確認
+
+### 記録しておくこと
+- GL7000: FIFO で動いた最小のサンプル間隔、`timing ±`、`overflow`
+- `lag max`(10MS と最小間隔で)、MC latency とその種類 (`mid-exposure` / `camera recv`)
+- 衝撃試験の中央値・`sd`、反映した `MC delay` / `Force delay`
+- `k`、`V0`
+- 記録した CSV と、不具合時の `status.json`・エラーメッセージ
 
 ---
 
@@ -161,7 +234,7 @@ MotionForceAnalyzer.exe --autostart --duration 60 --record trial01.csv ^
 
 | ソース | サンプル時刻 | 残る誤差 |
 |---|---|---|
-| NatNet | 受信時刻 − `SecondsSinceHostTimestamp(CameraMidExposureTimestamp)` = カメラ露光の中央時刻。Motive と同一 PC なので QPC で正確に換算できる | ほぼ一定の残留遅延のみ |
+| NatNet | 受信時刻 − `SecondsSinceHostTimestamp(CameraMidExposureTimestamp)` = カメラ露光の中央時刻。Motive と同一 PC なので QPC で正確に換算できる。露光時刻が 0 で届く場合(Motive 3.1.0 Beta 1 で確認)は `CameraDataReceivedTimestamp` で代用 | ほぼ一定の残留遅延のみ(代用時は露光〜カメラデータ受信の数 ms も含む → 衝撃試験で補正) |
 | GL7000 (FIFO) | `t0 + サンプル番号 × サンプル間隔`。`t0` は `:MEAS:OUTP:ACK?` の送受信時刻から得られる上限/下限を積み重ねて区間推定 | 約 ±0.5 ms(実機で確認)+ 本体内部の一定遅延 |
 | GL7000 (Poll) | 問い合わせの送信〜受信の中点 | サンプル間隔ぶん(10 ms)+ 取りこぼし/重複 |
 

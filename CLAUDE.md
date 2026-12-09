@@ -85,13 +85,25 @@ Arduino (GIGA R1) による床反力入力は 2026-11 に廃止した(SerialSour
 
 ## ハードウェア構成の実測メモ
 
-- 床反力計の出力は 0〜約600mV(無負荷時ほぼ0V)。
-- GL7000 での床反力計の実配線は **Analog Unit2 CH3 (`CH2-3`)**。UI 既定値: レンジ `1V`、サンプル間隔 `10MS`。
+- 床反力計の出力は 0〜約600mV(無負荷時ほぼ0V)。2026-12-09 実測 (CH2-3): 無負荷 約 0.040V (ノイズ ±2mV)、
+  人が乗ると 0.8〜1.06V → 1V レンジを超えうるので **既定レンジを `2V`** にした。
+- GL7000 での床反力計の実配線は **Analog Unit2 CH3 (`CH2-3`)**。UI 既定値: レンジ `2V`、サンプル間隔 `10MS`。
+  床反力計は 4 枚あり、ほかに CH5-3 / CH4-3 にもつながっている (押すと約 +0.54V)。
+  2026-12-09 は CH2-3 のケーブルが GL7000 から抜けていて ±50mV のノイズだけだった (挿して解決)。
+  配線が分からなくなったら `--gl7000-scan SEC` (全 ch を ON にして読み、動いた ch を表示)。
+- GL-Connection (Graphtec 純正ソフト) が起動していると USB を占有し、本アプリは
+  「GL7000 が見つかりません」になる。
 - GL7000 は fw 2.20、アナログ 70ch (7ユニット×10ch)。`:MEAS:OUTP:REC?` → 160 バイト/レコード
   (アナログ 70 word + アラーム 7 + AO + M + S)。OFF の CH は 32766 が入る。
 - `:AMP:CH2-3?` の応答は `:AMP:CH2-3:INP DC;...` とユニット-CH 形式のまま返る
   (通し番号 13 にはならない)。通し番号は (unit-1)*10+ch で自前計算する。
 - FIFO 方式の実測: 100Hz で取りこぼし無し、時刻推定の不確かさ幅 約 1ms。
+  2026-12-09: 1MS / 2MS でも 15 秒間 FIFO のまま overflow 0・欠損 0・平均間隔ちょうど (不確かさ幅 0.7〜0.9ms)。
+- Motive は **3.1.0 Beta 1**(同一 PC、127.0.0.1:1510/1511)。2026-12-09 時点:
+  - Multicast では Connect が失敗し **Unicast で接続できる** → NatNetSource は Multicast → Unicast の順に試す
+  - フレームの `CameraMidExposureTimestamp` が **0** で届く (CameraDataReceivedTimestamp / TransmitTimestamp は入る)
+    → 露光時刻が 0 なら CameraDataReceivedTimestamp で代用する (カメラ稼働・剛体トラッキング中も 0 だった)
+  - 登録済み剛体は `Rigid Body 001` (ID 1)。衝撃試験に使った
 
 ## アプリ (MotionForceAnalyzer) の現状 (Phase 1 完了 / Phase 2 進行中)
 
@@ -109,6 +121,9 @@ Phase 2 で追加:
   スケルトンが Local 座標で配信されていそうなら警告 (ボーン位置 ≒ 記述の offset で判定)。
 - 時刻同期:
   - MC のサンプル時刻 = 受信時刻 − SecondsSinceHostTimestamp(CameraMidExposureTimestamp)
+    (0 で届いたら CameraDataReceivedTimestamp で代用。UI に `(mid-exposure)` / `(camera recv)`、
+    status.json に `natnet_connection` / `natnet_frames` / `natnet_frames_exposure_time` /
+    `natnet_frames_camera_recv_time` を出す)
     (カメラ露光中央時刻。Motive と同一 PC なので正確)
   - GL7000 FIFO: `:MEAS:OUTP:ACK?` で全サンプルを取得し、時刻 = t0 + 番号×dt。
     t0 は ACK? の送受信時刻から上限/下限を積み重ねて区間推定(ドリフト 100ppm 許容)。
@@ -146,7 +161,15 @@ Phase 2 で追加:
   (2階差分が最大の点の前後 3 点ずつの直線の交点) の差を衝撃ごとに出し、中央値を
   記録時の force_delay_ms に足して Live の MC/Force delay に反映できる (負なら MC 側へ回す)。
   合成データで 1kHz の力なら誤差 ~0.2ms、100Hz (10MS) だと sd ~3ms・偏り ~-3ms →
-  衝撃試験は GL7000 を 1MS〜2MS で取るのが望ましい (FIFO がその速度で動くかは実機未確認)
+  衝撃試験は GL7000 を 1MS〜2MS で取るのが望ましい (FIFO で 1MS 動作は実機確認済み)
+- **実機の衝撃試験 (2026-12-09)**: `Rigid Body 001` を CH2-3 の床反力計に落下、GL7000 1MS/2V、MC 100Hz。
+  1 回目 (遅延 0): 23 回検出、force − MC の中央値 −8.35ms (sd 1.90)。2 回目 (MC delay 8.3): 11 回、
+  中央値 +1.82ms (sd 1.97)。2 回分 34 回をまとめると必要な MC delay = 平均 7.65±0.38ms (中央値 7.08)。
+  → **既定 MC delay = 7.5ms、Force delay = 0**。1 回ごとの sd ~2ms は MC 100Hz による。
+  回ごとに ~1.8ms 違ったので、厳密にやるなら衝撃回数を増やすか MC のフレームレートを上げる。
+  記録データはリポジトリ外の `C:/Users/r04i28/Documents/mfa_data/2026-12-09/` (内容は同フォルダの README.txt)
+- `--gl7000-scan SEC`: 全アナログ ch を DC/指定レンジで ON にし、FIFO で SEC 秒読んで ch ごとの
+  min/max/平均と 0.5s ごとのタイムラインを表示して終了 (`GL7000Source::scanChannels`)。配線確認用
 - 自己テスト `MotionForceAnalyzerTests` (記録→再生往復、v1 読込、補間、衝撃遅延推定)
 
 チャンネル: `<ターゲット名>.X/Y/Z` (MC), Force.V/N (床反力)
@@ -154,8 +177,11 @@ Phase 2 で追加:
 ## 既知の制約 / 今後やりたいこと (Phase 2+)
 
 - 胸骨圧迫の評価指標(圧迫の深さ・テンポ・姿勢角度など)の算出
-- 衝撃試験の遅延解析は実装済みだが、実機データでの検証は未了 (GL7000 を 1MS 等で FIFO 取得できるかも含む)
-- NatNet まわり(複数ターゲット・露光時刻補正・Local 座標警告)は Motive 実機での確認が未了
+- 衝撃試験は実機で実施済み (上記)。未実施: 力の校正 (k, V0)、胸骨圧迫の試し記録、
+  実機での Live 表示遅延 (lag max) の確認。手順は README「実機テスト手順」
+- NatNet: 接続 (Unicast)・フレーム受信 (100Hz)・剛体の座標取得 (時刻間隔 sd 0.08ms、静止ノイズ 0.017mm)
+  は実機確認済み。カメラ稼働中も CameraMidExposureTimestamp は 0 (Motive 3.1.0 Beta 1)。
+  スケルトン / 複数ターゲット / Local 座標警告は未確認
 - DataBus にチャンネル削除は無い。ターゲットを外してもチャンネルは残り、更新が止まるだけ
 
 ## コーディング方針

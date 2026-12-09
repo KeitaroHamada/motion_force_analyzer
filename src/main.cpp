@@ -165,9 +165,13 @@ struct CliArgs {
     bool        zeroSet = false;     // --zero-offset V0 (無負荷時の電圧 [V])
     double      zeroOffset = 0.0;
     bool        noExposureTime = false; // --no-exposure-time (MC を受信時刻で記録)
-    double      mcDelayMs = 0.0;     // --mc-delay-ms  (MC の残留遅延補正 [ms])
+    // --mc-delay-ms (MC の残留遅延補正 [ms])。既定値は 2026-12-09 の衝撃試験 (34 回、
+    // Motive 3.1.0 Beta 1 / 露光時刻なし→カメラデータ受信時刻で代用 / GL7000 1MS) の平均 7.65±0.38ms から。
+    // Motive の設定・バージョンや機材を変えたら衝撃試験でやり直す
+    double      mcDelayMs = 7.5;
     double      forceDelayMs = 0.0;  // --force-delay-ms (床反力の残留遅延補正 [ms])
     double      displayDelayMs = 200.0; // --display-delay-ms (Live 表示を遅らせる量 [ms])
+    double      gl7000Scan = 0.0;    // --gl7000-scan SEC (全チャンネルを読んで配線確認、終了)
     std::string impact;             // --impact CSV (衝撃試験を解析して終了)
     std::string impactMc;            // --impact-mc NAME   (既定: 最初の *.Y)
     std::string impactForce;         // --impact-force NAME (既定: Force.N → Force.V)
@@ -206,6 +210,7 @@ static CliArgs parseArgs(int argc, char** argv) {
         else if (s == "--mc-delay-ms")    a.mcDelayMs = std::atof(val("0").c_str());
         else if (s == "--force-delay-ms") a.forceDelayMs = std::atof(val("0").c_str());
         else if (s == "--display-delay-ms") a.displayDelayMs = std::atof(val("200").c_str());
+        else if (s == "--gl7000-scan")    a.gl7000Scan = std::atof(val("30").c_str());
         else if (s == "--impact")         a.impact = val("");
         else if (s == "--impact-mc")      a.impactMc = val("");
         else if (s == "--impact-force")   a.impactForce = val("");
@@ -218,9 +223,54 @@ static CliArgs parseArgs(int argc, char** argv) {
     return a;
 }
 
+// --gl7000-scan SEC: 全アナログチャンネルを読み、動いたチャンネルを表示して終了 (配線確認用)
+static int runGl7000ScanCli(double seconds, const std::string& range, const std::string& sample) {
+    const double binSec = 0.5;
+    DataBus bus;
+    GL7000Source gl(bus);
+    std::printf("GL7000 scan: %.0f s, range %s, sample %s ... press the force plates now\n",
+                seconds, range.c_str(), sample.c_str());
+    std::fflush(stdout);
+    std::vector<GL7000Source::ScanResult> res;
+    if (!gl.scanChannels(range, sample, seconds, binSec, res)) {
+        std::printf("scan failed: %s\n", gl.lastError().c_str());
+        return 1;
+    }
+    std::printf("IDN: %s\n", gl.idn().c_str());
+    std::vector<size_t> idx;
+    int off = 0;
+    for (size_t i = 0; i < res.size(); ++i) {
+        if (res[i].n == 0) ++off; else idx.push_back(i);
+    }
+    std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
+        return (res[a].vmax - res[a].vmin) > (res[b].vmax - res[b].vmin);
+    });
+    std::printf("%d channels, %d without valid samples (OFF/over-range)\n", (int)res.size(), off);
+    std::printf("channel   n       min[V]    max[V]    p-p[V]    mean[V]\n");
+    for (size_t r = 0; r < idx.size(); ++r) {
+        const auto& s = res[idx[r]];
+        std::printf("%-8s %7zu %9.4f %9.4f %9.4f %9.4f\n", s.name.c_str(), s.n, s.vmin, s.vmax,
+                    s.vmax - s.vmin, s.mean);
+    }
+    // 振れ幅の大きい上位チャンネルのタイムライン (binSec ごとの平均、ベースラインからの差)
+    std::printf("\ntimeline (%.1f s bins, mean - first-bin mean, mV) for top channels:\n", binSec);
+    for (size_t r = 0; r < idx.size() && r < 8; ++r) {
+        const auto& s = res[idx[r]];
+        std::printf("%-8s", s.name.c_str());
+        double base = s.binMean.empty() ? 0.0 : s.binMean[0];
+        for (double m : s.binMean) std::printf(" %4.0f", (m - base) * 1e3);
+        std::printf("\n");
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     CliArgs cli = parseArgs(argc, argv);
     if (!cli.impact.empty()) return runImpactCli(cli.impact, cli.impactMc, cli.impactForce);
+    if (cli.gl7000Scan > 0.0)
+        return runGl7000ScanCli(cli.gl7000Scan,
+                                cli.gl7000Range.empty() ? "2V" : cli.gl7000Range,
+                                cli.gl7000Sample.empty() ? "10MS" : cli.gl7000Sample);
     // ---- GLFW / OpenGL 初期化 ----
     if (!glfwInit()) { std::fprintf(stderr, "glfwInit failed\n"); return 1; }
     const char* glsl_version = "#version 130";
@@ -266,7 +316,7 @@ int main(int argc, char** argv) {
     // UI 状態
     Mode   mode = Mode::Live;
     char   gl7000Channel[16]  = "CH2-3";  // 床反力計の実配線 (Analog Unit2 CH3)
-    char   gl7000Range[16]    = "1V";
+    char   gl7000Range[16]    = "2V";     // 人が乗ると ~1.06V になり 1V レンジを超えるため 2V
     char   gl7000SampInt[16]  = "10MS";
     int    gl7000Mode = 0;              // 0=FIFO (推奨), 1=Poll (ONECSV)
     // NatNet 追跡ターゲット。CLI 指定分はアセット構成の取得後に解決する
@@ -431,6 +481,10 @@ int main(int argc, char** argv) {
                     sf << "  \"gl7000_timing_uncertainty_ms\": " << gl7000.timingUncertainty() * 1e3 << ",\n";
                     sf << "  \"gl7000_overflows\": " << gl7000.overflowCount() << ",\n";
                     sf << "  \"natnet_connected\": " << (natnet.connected() ? "true" : "false") << ",\n";
+                    sf << "  \"natnet_connection\": \"" << natnet.connectionType() << "\",\n";
+                    sf << "  \"natnet_frames\": " << natnet.framesReceived() << ",\n";
+                    sf << "  \"natnet_frames_exposure_time\": " << natnet.framesWithExposureTime() << ",\n";
+                    sf << "  \"natnet_frames_camera_recv_time\": " << natnet.framesWithCameraRecvTime() << ",\n";
                     sf << "  \"natnet_skeleton_local_warning\": " << (natnet.skeletonLooksLocal() ? "true" : "false") << ",\n";
                     sf << "  \"natnet_targets\": [";
                     {
@@ -593,6 +647,12 @@ int main(int argc, char** argv) {
             ImGui::SameLine();
             ImGui::TextColored(natnet.connected() ? ImVec4(0,1,0,1) : ImVec4(1,0.4f,0.4f,1),
                                natnet.connected() ? "NatNet: OK" : "NatNet: --");
+            if (natnet.connected()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("[%s]", natnet.connectionType().c_str());
+            } else if (!natnet.lastError().empty()) {
+                ImGui::TextColored(ImVec4(1,0.4f,0.4f,1), "%s", natnet.lastError().c_str());
+            }
             if (natnet.skeletonLooksLocal()) {
                 ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.0f, 1.0f),
                     "警告: スケルトンが Local 座標で配信されているようです。"
@@ -676,7 +736,13 @@ int main(int argc, char** argv) {
                 ImGui::SetTooltip("衝撃試験などで実測した残留遅延。各サンプル時刻からこの値を差し引く");
             ImGui::EndDisabled();
             double lat = natnet.latencySeconds();
-            if (lat >= 0.0) { ImGui::SameLine(); ImGui::TextDisabled("MC latency %.1f ms", lat * 1e3); }
+            if (lat >= 0.0) {
+                // 露光中央時刻が来ていればそれ、無ければカメラデータ受信時刻で補正している
+                bool exp = natnet.framesWithExposureTime() > 0 &&
+                           natnet.framesWithExposureTime() >= natnet.framesWithCameraRecvTime();
+                ImGui::SameLine();
+                ImGui::TextDisabled("MC latency %.1f ms (%s)", lat * 1e3, exp ? "mid-exposure" : "camera recv");
+            }
             natnet.setUseExposureTime(mcUseExposureTime);
             natnet.setTimeOffset(mcDelayMs * 1e-3);
             gl7000.setTimeOffset(forceDelayMs * 1e-3);
