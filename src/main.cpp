@@ -1006,11 +1006,21 @@ int main(int argc, char** argv) {
                 if (lag < 0.0 || lag > 2.0) continue;   // 止まっているチャンネルは除外
                 if (lag > maxLag) { maxLag = lag; maxLagName = bus.channelName(c); }
             }
+            // 毎フレームの値は激しく変わって読めないので、1 秒ごとにその 1 秒間の最大を表示する
+            static double lagAccum = -1.0, lagShown = -1.0, lagWindowStart = -1.0;
+            static std::string lagAccumName, lagShownName;
+            if (maxLag > lagAccum) { lagAccum = maxLag; lagAccumName = maxLagName; }
+            if (lagWindowStart < 0.0) lagWindowStart = liveNow;
+            if (liveNow - lagWindowStart >= 1.0) {
+                lagShown = lagAccum; lagShownName = lagAccumName;
+                lagAccum = -1.0; lagAccumName.clear();
+                lagWindowStart = liveNow;
+            }
             ImGui::SameLine();
-            if (maxLag >= 0.0) {
-                bool short_ = maxLag * 1e3 > displayDelayMs;
+            if (lagShown >= 0.0) {
+                bool short_ = lagShown * 1e3 > displayDelayMs;
                 ImGui::TextColored(short_ ? ImVec4(1, 0.6f, 0.2f, 1) : ImVec4(0.6f, 0.6f, 0.6f, 1),
-                                   "lag max %.0f ms (%s)%s", maxLag * 1e3, maxLagName.c_str(),
+                                   "lag max %.0f ms (%s, peak/1s)%s", lagShown * 1e3, lagShownName.c_str(),
                                    short_ ? "  > display delay" : "");
             } else {
                 ImGui::TextDisabled("lag: -");
