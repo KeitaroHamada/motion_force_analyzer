@@ -146,6 +146,9 @@ Phase 2 で追加:
 - 力の校正 UI: `Force.N = (Force.V - V0) * k`。k [N/V] と V0 [V] を入力、Zero ボタンで
   直近 0.5 秒の Force.V 平均を V0 に設定。k=0 のときは Force.N を出さない。
   Force.V は生電圧のまま(オフセットを引かない)。
+  **既定 k = 610 N/V、V0 = 0.033 V** (2026-12-09 体重校正: 55.05kg = 539.86N を CH2-3 / 2V で 2 回、
+  k = 615.2 / 605.2 → 平均 610.2。立ち方で ±0.8%)。V0 は 0.0317〜0.0331V と乗り降りでも数 mV 動き、
+  1V レンジのときは 0.040V だった → 計測前に無負荷で Zero を押す。データは mfa_data/2026-12-09/calib01
 - ヘッドレス自動運転用 CLI 引数: `--target rb:<名前|ID>` / `--target sk:<スケルトン>:<ボーン>`
   (複数可。旧 `--track/--id/--bone` も互換) `--gl7000-channel` `--gl7000-range`
   `--gl7000-sample` `--gl7000-mode fifo|poll` `--no-exposure-time` `--mc-delay-ms`

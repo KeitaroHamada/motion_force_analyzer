@@ -333,8 +333,10 @@ int main(int argc, char** argv) {
     double displayDelayMs = cli.displayDelayMs;
 
     // 力の校正: Force.N = (Force.V - forceZeroV) * forceVoltToNewton
-    double forceVoltToNewton = 0.0;   // [N/V] 0 なら Force.N を出さない
-    double forceZeroV        = 0.0;   // 無負荷時の電圧 [V]
+    // 既定値は 2026-12-09 の体重校正 (55.05kg = 539.86N、CH2-3、2V レンジ、2 回の平均) から。
+    // V0 は日・レンジで数 mV 変わるので、計測前に無負荷で Zero を押すこと
+    double forceVoltToNewton = 610.0; // [N/V] 0 なら Force.N を出さない
+    double forceZeroV        = 0.033; // 無負荷時の電圧 [V]
     double zeroAvgSec        = 0.5;   // Zero ボタンで平均を取る区間 [s]
     std::string zeroMsg;
 
