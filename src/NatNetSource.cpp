@@ -78,9 +78,24 @@ bool NatNetSource::start(const std::string& serverAddr, const std::string& local
         }
     }
     lastError_.clear();
+    lastFrameNo_ = -1;
+    chFrame_.store(bus_.addChannel("Motive.Frame"));
     connected_.store(true);
     latencyEma_.store(-1.0);
     refreshAssets();
+    return true;
+}
+
+bool NatNetSource::sendCommand(const std::string& cmd, int* response, std::string* err) {
+    if (!client_) { if (err) *err = "NatNet 未接続"; return false; }
+    void* resp = nullptr;
+    int   nBytes = 0;
+    ErrorCode ec = client_->SendMessageAndWait(cmd.c_str(), 3, 500, &resp, &nBytes);
+    if (ec != ErrorCode_OK) {
+        if (err) *err = "コマンド送信失敗 (err " + std::to_string((int)ec) + "): " + cmd;
+        return false;
+    }
+    if (response) *response = (resp && nBytes >= (int)sizeof(int)) ? *(int*)resp : 0;
     return true;
 }
 
@@ -212,6 +227,16 @@ bool NatNetSource::addRigidBodyTarget(int rigidBodyId) {
     return addTarget(t);
 }
 
+int NatNetSource::addAllBones(int skeletonId) {
+    std::vector<AssetInfo> list = assets();
+    int n = 0;
+    for (const auto& a : list)
+        if (a.isSkeleton && a.id == skeletonId)
+            for (const auto& b : a.bones)
+                if (addSkeletonTarget(a.id, b.id)) ++n;
+    return n;
+}
+
 bool NatNetSource::addTargetBySpec(const std::string& spec, std::string* err) {
     auto fail = [&](const std::string& m) { if (err) *err = m; return false; };
     std::vector<std::string> p = splitColon(spec);
@@ -231,6 +256,10 @@ bool NatNetSource::addTargetBySpec(const std::string& spec, std::string* err) {
                 sk = &a;
         if (!sk) return fail("skeleton not found: " + p[1]);
         const std::string& b = p[2];
+        if (b == "*") {
+            addAllBones(sk->id);   // 追加済みのボーンは飛ばす
+            return true;
+        }
         if (!b.empty() && b[0] == '@' && isInteger(b.substr(1))) {   // 配列 index 指定(旧 --bone 互換)
             int idx = std::atoi(b.c_str() + 1);
             if (idx < 0 || idx >= (int)sk->bones.size()) return fail("bone index out of range: " + b);
@@ -302,6 +331,16 @@ void NatNetSource::onFrame(sFrameOfMocapData* data) {
         if (useExposureTime_.load()) tSample = now - lat;
     }
     tSample -= timeOffset_.load();
+
+    // Motive のフレーム番号 (CSV と Take の突き合わせ用) と、飛んだフレームの数
+    {
+        int64_t fno = data->iFrame;
+        if (lastFrameNo_ >= 0 && fno > lastFrameNo_ + 1 && fno - lastFrameNo_ < 100000)
+            framesDropped_.fetch_add((uint64_t)(fno - lastFrameNo_ - 1));
+        lastFrameNo_ = fno;
+        int ch = chFrame_.load();
+        if (ch >= 0) bus_.push(ch, tSample, (double)fno);
+    }
 
     // params bit1: Motive 側のモデル構成が変わった → UI スレッドで再取得してもらう
     if (data->params & 0x02) assetsChanged_.store(true);

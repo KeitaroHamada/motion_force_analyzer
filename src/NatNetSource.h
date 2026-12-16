@@ -4,6 +4,8 @@
 //
 // * 接続時に GetDataDescriptionList() でアセット構成(スケルトン名・ボーン名・剛体名)を取得し、
 //   UI からは名前で対象を選べる。
+// * Motive のフレーム番号を "Motive.Frame" チャンネルに記録する (CSV の各 MC 行と
+//   Motive の Take のフレームを後から 1 対 1 で突き合わせられる)。
 // * 追跡対象(ターゲット)は複数同時に持てる。各ターゲットは "<label>.X/Y/Z" の
 //   3チャンネルとして DataBus に登録される(label はボーン名 / 剛体名)。
 
@@ -78,14 +80,24 @@ public:
     uint64_t framesReceived() const { return frames_.load(); }
     uint64_t framesWithExposureTime() const { return framesExposure_.load(); }
     uint64_t framesWithCameraRecvTime() const { return framesCameraRecv_.load(); }
+    // Motive のフレーム番号 (iFrame) が飛んだ数 = 受け取れなかったフレーム数の目安
+    uint64_t framesDropped() const { return framesDropped_.load(); }
+
+    // ---- Motive へのコマンド (NatNet SendMessageAndWait) ----
+    // 例: "SetRecordTakeName,cpr01" / "StartRecording" / "StopRecording"。
+    // 送れたら true、*response に Motive の応答 (int, 0 が成功のことが多い)。UI スレッドから呼ぶ
+    bool sendCommand(const std::string& cmd, int* response = nullptr, std::string* err = nullptr);
 
     // ---- ターゲット ----
     // 追加に成功したら true。同じ対象が登録済みなら false。
     bool addSkeletonTarget(int skeletonId, int boneId);
     bool addRigidBodyTarget(int rigidBodyId);
+    // スケルトンの全ボーンを追加。追加できた数を返す
+    int  addAllBones(int skeletonId);
     // CLI 用の文字列指定。アセット構成取得後に呼ぶこと。
     //   "rb:<剛体名|ID>"
     //   "sk:<スケルトン名|ID>:<ボーン名|ボーンID>"   ("@N" でボーン配列 index 指定)
+    //   "sk:<スケルトン名|ID>:*"                      (全ボーン)
     bool addTargetBySpec(const std::string& spec, std::string* err = nullptr);
     void removeTarget(int index);
     void clearTargets();
@@ -115,6 +127,9 @@ private:
     std::atomic<uint64_t>  frames_{0};
     std::atomic<uint64_t>  framesExposure_{0};
     std::atomic<uint64_t>  framesCameraRecv_{0};
+    std::atomic<uint64_t>  framesDropped_{0};
+    int64_t                lastFrameNo_ = -1;   // NatNet スレッドのみ
+    std::atomic<int>       chFrame_{-1};        // "Motive.Frame" チャンネル
 
     mutable std::mutex     targetsMtx_;
     std::vector<Target>    targets_;
