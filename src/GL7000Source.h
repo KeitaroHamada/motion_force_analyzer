@@ -1,6 +1,11 @@
 // GL7000Source.h
 // Graphtec GL7000 データロガーに USB (gtcusbr.dll) 経由で接続し、
-// アンプ入力チャンネルの電圧を "Force.V"/"Force.N" として DataBus に push する。
+// アンプ入力チャンネルの電圧を DataBus に push する。
+// 1 チャンネル (例 "CH2-3") なら "Force.V"/"Force.N"。
+// 複数の床反力計 (例 "CH2-3=M1+,CH5-3=M2+,CH4-3=Knee,CH3-3=Foot") なら板ごとに
+// "Force.<label>.V/N" を出し、'+' を付けた板の合計を "Force.V"/"Force.N" にする
+// (胸骨圧迫で模型を 2 枚に載せたときの合計など)。全 ch は同じ FIFO レコードに入るので
+// 合計はサンプルごとに厳密に同時刻。
 //
 // 取得方式は2種類:
 //   * Fifo (既定): ":MEAS:OUTP:ACK?" で本体の FIFO バッファ(5000点)に溜まった
@@ -31,8 +36,21 @@ public:
     GL7000Source(DataBus& bus);
     ~GL7000Source();
 
-    // channel: アンプ入力指定 (例 "CH1-1" = Analog Unit1 CH1)
-    // range:   入力レンジ (例 "1V", "500MV")
+    // ---- 床反力計 (板) の指定 ----
+    struct PlateSpec {
+        std::string ch;       // "CH2-3"
+        std::string label;    // "M1" (単独・ラベル無しなら空)
+        bool sum = false;     // Force.V/N の合計に入れる ('+')
+    };
+    static constexpr int kMaxPlates = 8;
+    // "CH2-3" / "CH2-3=M1+,CH5-3=M2+,CH4-3=Knee" を解釈する。空白は無視
+    static bool parsePlateSpec(const std::string& spec, std::vector<PlateSpec>& out, std::string* err = nullptr);
+    // 板ごとの DataBus チャンネル名 (単独・ラベル無しなら Force.V / Force.N)
+    static std::string plateVoltName(const std::vector<PlateSpec>& ps, int i);
+    static std::string plateForceName(const std::vector<PlateSpec>& ps, int i);
+
+    // channel: アンプ入力指定 (例 "CH1-1" = Analog Unit1 CH1)。上の書式で複数可
+    // range:   入力レンジ (例 "1V", "500MV")。全 ch 共通
     // sampleInterval: ":DATA:SAMP" に渡すサンプル間隔 (例 "10MS")
     // mode: 取得方式。Fifo の準備に失敗した場合は自動で Poll に切り替える
     bool start(const std::string& channel = "CH1-1",
@@ -51,14 +69,21 @@ public:
     // Fifo: 本体 FIFO が溢れてサンプルが失われた回数(検出したら時刻推定をやり直す)
     int overflowCount() const { return overflows_.load(); }
 
-    // 力の校正: Force.N = (V - zeroOffsetV) * voltToNewton
-    // voltToNewton が 0 なら Force.N は push しない。UI スレッドから書くので atomic。
-    void setForceCalibration(double voltToNewton) { voltToNewton_.store(voltToNewton); }
-    void setZeroOffset(double zeroOffsetV)        { zeroOffsetV_.store(zeroOffsetV); }
+    // 力の校正 (板ごと): N = (V - zeroOffsetV) * voltToNewton
+    // voltToNewton が 0 なら その板の N は push しない (合計 Force.N も出さない)。
+    // UI スレッドから書くので atomic。i は start() に渡した指定の順番
+    void setPlateCalibration(int i, double voltToNewton, double zeroOffsetV) {
+        if (i < 0 || i >= kMaxPlates) return;
+        voltToNewton_[i].store(voltToNewton);
+        zeroOffsetV_[i].store(zeroOffsetV);
+    }
+    // 旧 API: 全部の板に同じ値
+    void setForceCalibration(double voltToNewton) { for (auto& a : voltToNewton_) a.store(voltToNewton); }
+    void setZeroOffset(double zeroOffsetV)        { for (auto& a : zeroOffsetV_) a.store(zeroOffsetV); }
     // 実測した系の残留遅延 [s]。サンプル時刻から差し引く
     void setTimeOffset(double sec)                { timeOffset_.store(sec); }
 
-    int chVolt  = -1;   // Force.V
+    int chVolt  = -1;   // Force.V (単独の板、または合計)
     int chForce = -1;   // Force.N
 
     // ---- 配線確認用のチャンネルスキャン (CLI --gl7000-scan) ----
@@ -84,7 +109,8 @@ private:
     bool readBinaryBlock(std::vector<unsigned char>& out);   // "#6nnnnnn" + n バイト
     bool setupFifo(const std::string& range, const std::string& sampleInterval);
     void setError(const std::string& e);
-    void pushSample(double t, double volt);
+    // vals[i] = 板 i の電圧、valid[i] = 有効値か
+    void pushSample(double t, const double* vals, const bool* valid);
 
     void pollLoop();     // Poll 方式
     void fifoLoop();     // Fifo 方式
@@ -97,16 +123,21 @@ private:
     std::atomic<int>  activeMode_{(int)Mode::Fifo};
 
     // Fifo 用パラメータ (start 時に確定)
-    int    targetFlat_   = 0;      // 対象チャンネルの通し番号 (1始まり)
+    std::vector<PlateSpec> plates_;
+    int    nPlates_      = 0;
+    int    flat_[kMaxPlates]  = {}; // 各板の通し番号 (1始まり)
+    int    chV_[kMaxPlates]   = {}; // 各板の DataBus チャンネル
+    int    chN_[kMaxPlates]   = {};
+    bool   singlePlate_  = true;   // 単独・ラベル無し (Force.V/N が板そのもの)
+    bool   anySum_       = false;
     size_t recordBytes_  = 0;      // 1レコードのバイト数 (:MEAS:OUTP:REC?)
-    size_t analogOffset_ = 0;      // レコード内の対象アナログ値のバイト位置
     double fullScaleV_   = 0.0;    // ±20000 カウントに相当する電圧 [V]
     double dtSec_        = 0.0;    // サンプル間隔 [s]
     std::atomic<double> timingWidth_{-1.0};
     std::atomic<int>    overflows_{0};
 
-    std::atomic<double> voltToNewton_{0.0};  // [N/V]
-    std::atomic<double> zeroOffsetV_{0.0};   // 無負荷時の電圧 [V]
+    std::atomic<double> voltToNewton_[kMaxPlates] = {};  // [N/V]
+    std::atomic<double> zeroOffsetV_[kMaxPlates]  = {};  // 無負荷時の電圧 [V]
     std::atomic<double> timeOffset_{0.0};    // 残留遅延 [s]
     std::string idn_;
     mutable std::mutex errMtx_;

@@ -2,6 +2,7 @@
 #include "GL7000Source.h"
 #include <windows.h>
 #include <cstdlib>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <cctype>
@@ -93,6 +94,52 @@ namespace {
         }
         return out;
     }
+}
+
+bool GL7000Source::parsePlateSpec(const std::string& specIn, std::vector<PlateSpec>& out, std::string* err) {
+    out.clear();
+    std::string spec;
+    for (char c : specIn) if (!std::isspace((unsigned char)c)) spec += c;
+    auto fail = [&](const std::string& e) { if (err) *err = e; out.clear(); return false; };
+    size_t start = 0;
+    while (start < spec.size()) {
+        size_t c = spec.find(',', start);
+        std::string tok = spec.substr(start, c == std::string::npos ? std::string::npos : c - start);
+        start = (c == std::string::npos) ? spec.size() : c + 1;
+        if (tok.empty()) continue;
+        PlateSpec p;
+        if (tok.back() == '+') { p.sum = true; tok.pop_back(); }
+        size_t eq = tok.find('=');
+        p.ch = upper(eq == std::string::npos ? tok : tok.substr(0, eq));
+        if (eq != std::string::npos) p.label = tok.substr(eq + 1);
+        if (channelToFlat(p.ch) <= 0) return fail("チャンネル指定を解釈できません: " + p.ch);
+        for (char ch : p.label)
+            if (!(std::isalnum((unsigned char)ch) || ch == '_'))
+                return fail("ラベルは英数字と _ だけにしてください: " + p.label);
+        if (p.label == "V" || p.label == "N") return fail("ラベル V / N は使えません");
+        for (const auto& q : out) {
+            if (channelToFlat(q.ch) == channelToFlat(p.ch)) return fail("チャンネルが重複しています: " + p.ch);
+            if (!p.label.empty() && q.label == p.label) return fail("ラベルが重複しています: " + p.label);
+        }
+        out.push_back(p);
+    }
+    if (out.empty()) return fail("チャンネルが指定されていません");
+    if ((int)out.size() > kMaxPlates) return fail("チャンネルは " + std::to_string(kMaxPlates) + " 個までです");
+    if (out.size() > 1)
+        for (size_t i = 0; i < out.size(); ++i)
+            if (out[i].label.empty()) out[i].label = "P" + std::to_string(i + 1);   // 複数ならラベル必須
+    if (err) err->clear();
+    return true;
+}
+
+static bool singleUnlabeled(const std::vector<GL7000Source::PlateSpec>& ps) {
+    return ps.size() == 1 && ps[0].label.empty();
+}
+std::string GL7000Source::plateVoltName(const std::vector<PlateSpec>& ps, int i) {
+    return singleUnlabeled(ps) ? std::string("Force.V") : "Force." + ps[i].label + ".V";
+}
+std::string GL7000Source::plateForceName(const std::vector<PlateSpec>& ps, int i) {
+    return singleUnlabeled(ps) ? std::string("Force.N") : "Force." + ps[i].label + ".N";
 }
 
 GL7000Source::GL7000Source(DataBus& bus) : bus_(bus) {
@@ -194,7 +241,7 @@ bool GL7000Source::readBinaryBlock(std::vector<unsigned char>& out) {
 }
 
 bool GL7000Source::setupFifo(const std::string& range, const std::string& sampleInterval) {
-    if (targetFlat_ <= 0) { setError("FIFO: 対象チャンネル番号を取得できませんでした"); return false; }
+    if (nPlates_ <= 0) { setError("FIFO: 対象チャンネル番号を取得できませんでした"); return false; }
 
     fullScaleV_ = parseRangeVolts(range);
     if (fullScaleV_ <= 0.0) { setError("FIFO: 電圧レンジを解釈できません: " + range); return false; }
@@ -210,8 +257,8 @@ bool GL7000Source::setupFifo(const std::string& range, const std::string& sample
     recordBytes_ = (size_t)nums[0];
 
     // レコードの先頭はアナログ CH1-1, CH1-2, ... の順に 2 バイトずつ (OFF の CH も含む)
-    analogOffset_ = (size_t)(targetFlat_ - 1) * 2;
-    if (analogOffset_ + 2 > recordBytes_) { setError("FIFO: レコード長とチャンネル番号が矛盾しています"); return false; }
+    for (int i = 0; i < nPlates_; ++i)
+        if ((size_t)(flat_[i] - 1) * 2 + 2 > recordBytes_) { setError("FIFO: レコード長とチャンネル番号が矛盾しています"); return false; }
 
     // バッファをクリア (応答は "#6000000"、改行なし)
     if (!sendCommand(":MEAS:OUTP:CLR?")) return false;
@@ -237,17 +284,28 @@ bool GL7000Source::start(const std::string& channel, const std::string& range,
     sendCommand("*CLS");
     sendQuery("*IDN?", idn_);
 
-    // ":MEAS:OUTP:ONECSV?" はOFFになっていない(=有効な)全チャンネルを
-    // 固定順で1行のCSVに並べて返す。対象チャンネル以外を有効なままにすると
-    // 先頭フィールドが対象チャンネルの値にならず、別チャンネル(ノイズ等)を
-    // 読んでしまうため、対象以外は明示的にOFFにしてCSVを1チャンネルに絞る。
-    // (FIFO のバイナリレコードは ON/OFF に関係なく全チャンネル分が入る)
-    //
-    // チャンネル総数はユニット構成(何ユニット×何chか)によって機種ごとに
-    // 異なる(実機では 70ch = 7ユニット×10ch だった)ため固定値では決め打ちせず、
-    // ":INFO:CH?" で総数を取得し、対象チャンネルの flat 番号は
-    // ":AMP:<channel>?" の応答 (例 ":AMP:CH13:INP DC;..." ) から読み取る。
-    targetFlat_ = 0;
+    // ---- 対象チャンネル (板) ----
+    std::string perr;
+    if (!parsePlateSpec(channel, plates_, &perr)) {
+        setError(perr);
+        g_CloseDevice((HANDLE)device_);
+        device_ = nullptr;
+        return false;
+    }
+    nPlates_ = (int)plates_.size();
+    singlePlate_ = singleUnlabeled(plates_);
+    anySum_ = false;
+    for (int i = 0; i < nPlates_; ++i) {
+        // "CH2-3" (ユニット2 の CH3) → (2-1)*10+3 = 13。
+        // 実機 (GL7000 fw 2.20) の ":AMP:CH2-3?" 応答は ":AMP:CH2-3:INP DC;..." と
+        // ユニット-CH 形式をそのまま返すので、応答の "CH" 直後を atoi すると 2 になってしまう
+        // (以前はこれで別チャンネルを対象と誤認していた)。指定文字列から直接求め、
+        // 応答は問い合わせが通ることの確認にだけ使う。
+        flat_[i] = channelToFlat(plates_[i].ch);
+        chV_[i] = bus_.addChannel(plateVoltName(plates_, i));
+        chN_[i] = bus_.addChannel(plateForceName(plates_, i));
+        if (!singlePlate_ && plates_[i].sum) anySum_ = true;
+    }
     {
         std::string infoResp;
         int totalCh = 0;
@@ -255,28 +313,28 @@ bool GL7000Source::start(const std::string& channel, const std::string& range,
             size_t sp = infoResp.find(' ');
             if (sp != std::string::npos) totalCh = std::atoi(infoResp.c_str() + sp + 1);
         }
-
-        // 対象チャンネルの通し番号。"CH2-3" (ユニット2 の CH3) → (2-1)*10+3 = 13。
-        // 実機 (GL7000 fw 2.20) の ":AMP:CH2-3?" 応答は ":AMP:CH2-3:INP DC;..." と
-        // ユニット-CH 形式をそのまま返すので、応答の "CH" 直後を atoi すると 2 になってしまう
-        // (以前はこれで別チャンネルを対象と誤認していた)。指定文字列から直接求め、
-        // 応答は問い合わせが通ることの確認にだけ使う。
-        targetFlat_ = channelToFlat(channel);
-        std::string ampResp;
-        if (!sendQuery(":AMP:" + channel + "?", ampResp) || ampResp.find("CH") == std::string::npos) {
-            setError("チャンネル指定 " + channel + " に GL7000 が応答しません");
+        for (int i = 0; i < nPlates_; ++i) {
+            std::string ampResp;
+            if (!sendQuery(":AMP:" + plates_[i].ch + "?", ampResp) || ampResp.find("CH") == std::string::npos)
+                setError("チャンネル指定 " + plates_[i].ch + " に GL7000 が応答しません");
         }
-
-        if (totalCh > 0 && targetFlat_ > 0) {
-            for (int i = 1; i <= totalCh; ++i) {
-                if (i != targetFlat_)
-                    sendCommand(":AMP:CH" + std::to_string(i) + ":INP OFF");
+        // ":MEAS:OUTP:ONECSV?" はOFFになっていない(=有効な)全チャンネルを
+        // 通し番号順に1行のCSVに並べて返す。対象以外を有効なままにすると別チャンネル
+        // (ノイズ等) を読んでしまうため、対象以外は明示的に OFF にする。
+        // (FIFO のバイナリレコードは ON/OFF に関係なく全チャンネル分が入る)
+        // チャンネル総数はユニット構成で変わる (実機は 70ch = 7ユニット×10ch) ので ":INFO:CH?" で取る。
+        if (totalCh > 0) {
+            for (int f = 1; f <= totalCh; ++f) {
+                bool target = false;
+                for (int i = 0; i < nPlates_; ++i) target = target || (flat_[i] == f);
+                if (!target) sendCommand(":AMP:CH" + std::to_string(f) + ":INP OFF");
             }
         }
     }
-
-    sendCommand(":AMP:" + channel + ":INP DC");
-    sendCommand(":AMP:" + channel + ":RANG " + range);
+    for (int i = 0; i < nPlates_; ++i) {
+        sendCommand(":AMP:" + plates_[i].ch + ":INP DC");
+        sendCommand(":AMP:" + plates_[i].ch + ":RANG " + range);
+    }
     sendCommand(":DATA:SAMP " + sampleInterval);
     sendCommand(":MEAS:START");
 
@@ -357,6 +415,9 @@ bool GL7000Source::scanChannels(const std::string& range, const std::string& sam
 
     unsigned long long k = 0;
     const unsigned long long kEnd = (unsigned long long)(seconds / dtSec_);
+    // 70ch の設定に十数秒かかるので、計測が本当に始まった時点を知らせる (押し始めの合図)
+    std::printf("=== SAMPLING STARTED: press the plates now (%.0f s) ===\n", seconds);
+    std::fflush(stdout);
     while (k < kEnd) {
         if (!sendCommand(":MEAS:OUTP:ACK?") || !readBinaryBlock(blk)) { setError("scan: ACK? 失敗"); return finish(false); }
         if (blk.size() % recordBytes_ != 0) { setError("scan: レコード長が不正"); return finish(false); }
@@ -401,11 +462,26 @@ void GL7000Source::stop() {
     connected_.store(false);
 }
 
-void GL7000Source::pushSample(double t, double volt) {
-    bus_.push(chVolt, t, volt);
-    double k = voltToNewton_.load();
-    if (k != 0.0)
-        bus_.push(chForce, t, (volt - zeroOffsetV_.load()) * k);
+void GL7000Source::pushSample(double t, const double* vals, const bool* valid) {
+    double sumV = 0.0, sumN = 0.0;
+    bool sumOk = anySum_, sumNOk = anySum_;
+    for (int i = 0; i < nPlates_; ++i) {
+        const bool inSum = anySum_ && plates_[i].sum;
+        if (!valid[i]) { if (inSum) sumOk = sumNOk = false; continue; }
+        bus_.push(chV_[i], t, vals[i]);
+        double k = voltToNewton_[i].load();
+        if (k != 0.0) {
+            double n = (vals[i] - zeroOffsetV_[i].load()) * k;
+            bus_.push(chN_[i], t, n);
+            if (inSum) sumN += n;
+        } else if (inSum) {
+            sumNOk = false;
+        }
+        if (inSum) sumV += vals[i];
+    }
+    // 合計 (板ごとの k が違うと Force.V の合計は物理量として意味が薄い。Force.N を使う)
+    if (sumOk)  bus_.push(chVolt, t, sumV);
+    if (sumNOk) bus_.push(chForce, t, sumN);
 }
 
 // ------------------------------------------------------------
@@ -421,10 +497,24 @@ void GL7000Source::pollLoop() {
         }
         double tRecv = NowSeconds();
         // 応答例: "+1.000,-0.500,2010,LLLLLLLL,LLLL,LLLL"
-        // 先頭カンマ区切りの1フィールド目が対象アンプCHの電圧値[V]。
-        double volt = std::atof(line.c_str());
+        // 先頭から ON のアンプ CH の電圧値 [V] が通し番号順に並ぶ (対象以外は OFF にしてある)
+        int order[kMaxPlates];
+        for (int i = 0; i < nPlates_; ++i) order[i] = i;
+        std::sort(order, order + nPlates_, [&](int a, int b) { return flat_[a] < flat_[b]; });
+        double vals[kMaxPlates] = {};
+        bool   valid[kMaxPlates] = {};
+        size_t pos = 0;
+        for (int j = 0; j < nPlates_ && pos <= line.size(); ++j) {
+            size_t c = line.find(',', pos);
+            std::string f = line.substr(pos, c == std::string::npos ? std::string::npos : c - pos);
+            char* end = nullptr;
+            double v = std::strtod(f.c_str(), &end);
+            if (end != f.c_str()) { vals[order[j]] = v; valid[order[j]] = true; }
+            if (c == std::string::npos) break;
+            pos = c + 1;
+        }
         // 本体が値を確定したのは送信〜受信のどこか → 中点を時刻とする
-        pushSample(0.5 * (tSend + tRecv) - timeOffset_.load(), volt);
+        pushSample(0.5 * (tSend + tRecv) - timeOffset_.load(), vals, valid);
     }
 }
 
@@ -500,24 +590,27 @@ void GL7000Source::fifoLoop() {
             double t0 = 0.5 * (L + H);
             timingWidth_.store(H - L);
             double off = timeOffset_.load();
+            double vals[kMaxPlates];
+            bool   valid[kMaxPlates];
             for (size_t j = 0; j < n; ++j) {
-                const unsigned char* r = blk.data() + j * recordBytes_ + analogOffset_;
-                int16_t raw = (int16_t)(((uint16_t)r[0] << 8) | r[1]);   // ビッグエンディアン
-                // 正常値は ±20000 (フルスケール) 付近まで。OFF の CH は 32766 (0x7FFE) が入り、
-                // オーバーレンジ等も同様の特殊値になるので、電圧に換算せず捨てる
-                if (raw > 30000 || raw < -30000) {
-                    if (!invalidSeen) {
-                        setError("FIFO: 対象チャンネルが無効値(OFF/オーバーレンジ)を返しています");
+                const unsigned char* rec = blk.data() + j * recordBytes_;
+                for (int i = 0; i < nPlates_; ++i) {
+                    const unsigned char* r = rec + (size_t)(flat_[i] - 1) * 2;
+                    int16_t raw = (int16_t)(((uint16_t)r[0] << 8) | r[1]);   // ビッグエンディアン
+                    // 正常値は ±20000 (フルスケール) 付近まで。OFF の CH は 32766 (0x7FFE) が入り、
+                    // オーバーレンジ等も同様の特殊値になるので、電圧に換算せず捨てる
+                    valid[i] = !(raw > 30000 || raw < -30000);
+                    vals[i] = (double)raw / 20000.0 * fullScaleV_;
+                    if (!valid[i] && !invalidSeen) {
+                        setError("FIFO: " + plates_[i].ch + " が無効値(OFF/オーバーレンジ)を返しています");
                         invalidSeen = true;
                     }
-                    continue;
                 }
-                double volt = (double)raw / 20000.0 * fullScaleV_;
                 double t = t0 + (double)(k + j) * dtSec_ - off;
                 // t0 の更新で時刻が逆行しないようにする(補間・記録が単調増加を前提とするため)
                 if (t <= lastPushedT) t = lastPushedT + 1e-6;
                 lastPushedT = t;
-                pushSample(t, volt);
+                pushSample(t, vals, valid);
             }
         }
         k = kNext;
