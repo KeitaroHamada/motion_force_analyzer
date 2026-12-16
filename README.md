@@ -28,7 +28,8 @@
 - **X-Y プロット / 統計**: 任意の2チャンネルを共通時刻グリッドに線形補間して
   ヒステリシスループ・平均・標準偏差・最大最小・相関係数を表示
 - **CPR メトロノーム**: 既定 110 BPM、30 拍ごとにアクセント
-- **力の校正**: `Force.N = (Force.V - V0) * k`、Zero ボタンで V0 を設定
+- **力の校正**: `Force.N = (Force.V - V0) * k`、Zero ボタンで V0 を設定。床反力計を複数枚つなぐと板ごとに k / V0 を持ち、
+  `k from weight` で体重から k を求められる
 
 ---
 
@@ -93,6 +94,29 @@ ctest --test-dir build -C Release
 2. Speed / Seek で操作。「Recording conditions」で記録時の同期・校正条件を確認できる
 3. X ch / Y ch を選んで相関を観察(Sync Hz / Max gap で補間条件を変更可)
 
+### 胸骨圧迫: ばね板の線形性・速度・パワー・仕事 (CPR analysis)
+
+模型の胸 (ばねで沈む板) に剛体を付け、模型ごと床反力計に載せた記録を解析する。
+Replay → Load → **CPR analysis** → `Plate (rigid body)` と `Force` を選んで **Analyze**。
+
+| 量 | 求め方 |
+|---|---|
+| 変位 d [mm] | 板の剛体の位置を圧迫軸に射影。軸は既定で軌跡の主成分 (`Vertical axis` で鉛直に固定)、原点は力がほぼ 0 の間の中央値。圧迫方向が正 |
+| 速度 v [m/s] | d を 4 次 zero-phase Butterworth (既定 10 Hz) で平滑化して中心差分 |
+| パワー P [W] | P = F v (F も同じフィルタを通して位相をそろえる)。手 → 板 が正 |
+| 仕事 W [J] | ∫P dt。1 回ごとに圧迫相 (W comp, 正) と戻り相 (W recoil, 負)、その和 = F-d ループの面積 (板で失われた分) |
+| 線形性 | 接触中 (F > 5% ピーク) の d, F (平滑化なし) に F = k d + b を当てはめ: k [N/mm]、r、R²、残差。圧迫中/戻り中を分けた k、2 次項の割合、最大残差 %FS、F と d の相関が最大になる時間ずれ |
+
+- 解析は 2 チャンネルを共通グリッド (既定 200 Hz) に補間して行う。0.05 s を超える欠損 (板のマーカーが隠れた等) はまたがない
+- **Export** で `<CSV名>_cpr_series.csv` (t, d, v, F, P, W)、`_cpr_cycles.csv` (1 回ごと)、`_cpr_summary.json` を
+  書く。元の CSV は変更しない
+- CLI: `MotionForceAnalyzer.exe --cpr cpr01.csv [--cpr-plate ChestPlate] [--cpr-force Force.N] [--cpr-cutoff 10] [--cpr-axis y]`
+- 線形性の読み方: 純粋なばね + 同期が正確なら r ≈ 1、圧迫中と戻り中の k が同じ、ループ面積 ≈ 0、時間ずれ ≈ 0。
+  粘性・摩擦があると力が変位より先行し、ループが開いて r が下がる (合成データで c = 100 N·s/m だと r = 0.990)。
+  r だけでなく、ゆっくり押した試行の k と、圧迫中/戻り中の k の差も合わせて判断する
+- F は模型全体の下の床反力 (鉛直) なので、板の慣性 (板 0.5kg・加速度 ~3m/s² で ~1.5N) と模型の他部分の動きを含む
+- 仕事は「手が板 (模型) にした仕事」。救助者が体全体で使ったエネルギーではない
+
 ### 衝撃試験による残留遅延の測定
 
 **いつやるか**: 毎回の計測ではなく、装置構成が決まったときに 1 回やる校正。
@@ -143,7 +167,7 @@ MotionForceAnalyzer.exe --autostart --duration 60 --record trial01.csv ^
 |---|---|
 | `--target SPEC` | 追跡ターゲット(複数可)。`rb:<剛体名\|ID>` / `sk:<スケルトン名\|ID>:<ボーン名\|ID>`(`@N` で配列 index) |
 | `--track` `--id` `--bone` | 旧形式(1ターゲット)。`--target` に変換される |
-| `--gl7000-channel` `--gl7000-range` `--gl7000-sample` | GL7000 設定(既定 `CH2-3` / `2V` / `10MS`) |
+| `--gl7000-channel` `--gl7000-range` `--gl7000-sample` | GL7000 設定(既定 `CH2-3` / `2V` / `10MS`)。複数枚は `CH2-3=M1+,CH5-3=M2+,CH4-3=Knee,CH3-3=Foot` (板ごとに `Force.<ラベル>.V/N`、`+` の板の合計が `Force.V/N`。`--calib` / `--zero-offset` は全部の板に同じ値) |
 | `--gl7000-mode fifo\|poll` | GL7000 の取得方式(既定 fifo) |
 | `--gl7000-scan SEC` | 配線確認: 全アナログチャンネルを ON にして SEC 秒読み、振れ幅の大きい順とタイムラインを表示して終了 |
 | `--no-exposure-time` | MC を受信時刻で記録する(露光時刻補正を無効化) |
@@ -153,6 +177,9 @@ MotionForceAnalyzer.exe --autostart --duration 60 --record trial01.csv ^
 | `--record path.csv` `--autostart` `--duration SEC` | 記録の自動開始と自動終了 |
 | `--status path.json` | 状態ファイル(既定 `status.json`、`""` で無効) |
 | `--impact CSV` `--impact-mc NAME` `--impact-force NAME` | 衝撃試験の CSV を解析して JSON を出力し終了(既定: 最初の `*.Y` と `Force.N`→`Force.V`) |
+| `--cpr CSV` `--cpr-plate NAME` `--cpr-force NAME` `--cpr-cutoff HZ` `--cpr-axis pca\|y` | 胸骨圧迫 (ばね板) の CSV を解析し、JSON を出力 + `_cpr_*.csv/json` を書いて終了(既定: 記録時の最初の剛体と Force.N) |
+| `--no-motive-record` | 記録開始/停止時に Motive へ Take 録画のコマンドを送らない |
+| `--target sk:<スケルトン>:*` | スケルトンの全ボーンを追加 |
 
 ---
 
@@ -216,17 +243,65 @@ MotionForceAnalyzer.exe --autostart --duration 60 --record trial01.csv ^
 4. **Apply to Live sync** → `MC delay` / `Force delay` を控える
 5. (検証) 遅延を入れた状態でもう一度記録・解析し、中央値が ≈ 0 ms になれば OK
 
-### 6. 胸骨圧迫の試し記録
-1. 計測条件どおりに床反力計と圧迫対象を設置。手首・肘・肩など見たいボーンを Add target
-2. 本番の `Sample`、手順 3 の校正値、手順 5 の遅延を入れる
-3. **Start Metronome** (110 BPM) → **Start Rec** で 30 秒ほど圧迫 → **Stop Rec**
-4. Live / Replay で X-Y(手の `.Y` と `Force.N`)が毎回似たループを描くか確認
+### 6. 胸骨圧迫 (スーツ + ばね板の模型)
+
+**設置**
+- 床反力計 4 枚: **模型を 2 枚** (模型の脚がどちらかの板からはみ出さないように)、救助者の **膝を 1 枚、足 (つま先) を 1 枚**。
+  救助者の体のどこも模型の板に触れないこと (触れると圧迫力に体重が混ざる)。模型の 2 枚の合計 = 手が模型に加える力
+- 板と GL7000 の ch の対応を確かめる: GL-Connection を閉じて
+  `MotionForceAnalyzer.exe --gl7000-scan 20 --gl7000-range 2V` を実行し、表示中に板を 1 枚ずつ順番に押す。
+  タイムラインで動いた ch がその板 。**`=== SAMPLING STARTED ===` が出てから押す** (設定に ~20 秒かかる)。
+   2026-12-16: 奥・左 CH4-3 / 奥・右 CH5-3 / 手前・右 CH3-3 / 手前・左 CH2-3。全部平らならアンプの電源を確認
+- 4 枚の k は違う (2026-12-16: CH4-3 990 / CH5-3 994 / CH3-3 601 / CH2-3 614 N/V)。**毎回の実験の最初に板ごとに体重校正**する (下の「アプリ」4)
+- 板に剛体用マーカーを 3〜4 個 (非対称)。**手で隠れない板の縁**に、手首マーカーから数 cm 以上離して付ける。
+  Motive で板が無負荷の状態で剛体を作り、名前を付ける (例 `ChestPlate`)
+- スーツ (39 マーカー) のスケルトンを作る。Streaming: Rigid Bodies / Skeletons を ON、
+  **Skeleton Coordinates = Global**、Local Interface = 127.0.0.1
+- MC は衝撃試験と同じ 100 Hz のまま (変えるなら衝撃試験をやり直す)
+
+**アプリ**
+1. GL7000: Channel に 4 枚を書く。例 (ch は scan の結果に合わせる):
+   `CH4-3=ML+,CH5-3=MR+,CH3-3=R,CH2-3=L` (2026-12-16 の配置: 救助者から見て奥 = 模型、手前 = 膝と足)
+   (`ラベル+` が模型の板。その合計が `Force.N`、板ごとは `Force.M1.N` `Force.Knee.N` …)。
+   `2V` / **`1MS`** (衝撃試験で遅延を測ったのと同じ条件) / FIFO → Connect。
+   4 ch でも `overflow` が出ず `timing ±` が 1 ms 以下であることを 10 秒ほど見る (出たら `2MS`)
+2. NatNet → Connect → `ChestPlate` を Add target、スケルトンを選んで **Add all bones**
+   (全ボーンを生データとして記録。グラフでは非表示で追加される)
+3. Sync: `MC delay 7.5` / `Force delay 0` (既定値)
+4. **板ごとの校正** (各板の行に k / V0 / 最新値が出る)
+   1. 模型を載せ、誰も板に乗っていない状態で **Zero** (全部の板の V0 が入る)
+   2. 体重 (kg) を入れ、板を選び、その板 1 枚だけに静かに立って **k from weight** (直近 2 秒から k を計算)。
+      降りて (必要なら Zero し直し) 次の板へ。模型の板は模型を下ろしてから行うか、
+      模型を載せたまま Zero → 模型ごと板に乗って測る (V0 が模型込みなので差は体重だけになる)
+   3. もう一度 **Zero** (模型を載せ、誰も乗っていない状態)。`Force.N` ≈ 0 N、模型を手で押すと増え、
+      **膝 + 足の合計がその分だけ減る**ことを確認 (救助者が膝・足の板に乗った状態で)
+5. CSV Path を試行ごとの名前にする (例 `.../mfa_data/2026-12-16/spring01.csv`)。
+   同名があれば `_2` などが付き、**上書きはされない**。`Motive Take も録画` を ON
+   (Take 名 = CSV 名で Motive にも生データが残る。CSV の `Motive.Frame` 列が Take のフレーム番号)
+
+**試行** (どれも最初と最後に 5 秒、手を離して静止 → 原点とゼロ点のずれの確認に使う)
+- `spring01`: ばねの確認。ゆっくり (3 秒かけて) 最大まで押して戻す × 5 回、
+  さらに 10/20/30/40/50 mm 付近で 2 秒ずつ止める (粘性の影響が無いばね特性)
+- `cpr01`〜`cpr03`: メトロノーム 110 BPM で 30 秒連続圧迫。試行間は休憩
+
+**毎試行の後に確認**
+1. Stop Rec の表示 `保存しました: ... (lost 0)` と `Motive Take ...: sent`
+   (失敗と出たら Motive で手動録画する)
+2. Replay → Load (保存したパスが入っている) → CPR analysis → Analyze → Export
+3. `Axis tilt` が小さい (板がまっすぐ沈んでいる)、cycles が圧迫回数と合う、depth と rate が妥当、
+   k が spring01 と cpr で大きく違わない
+4. `status.json` の `natnet_frames_dropped` と `gl7000_overflows` が 0 のまま
+   (CSV 末尾の `# end_...` 行にも記録される)
+
+**終わったら** 日付フォルダ (CSV + `_cpr_*`) と Motive のセッションフォルダ (Take) を
+USB / クラウドにコピーしておく
 
 ### 記録しておくこと
+- 模型の型番・ばね、板のマーカー配置、被験者 (身長・体重)、試行ごとの内容
 - GL7000: FIFO で動いた最小のサンプル間隔、`timing ±`、`overflow`
 - `lag max`(10MS と最小間隔で)、MC latency とその種類 (`mid-exposure` / `camera recv`)
 - 衝撃試験の中央値・`sd`、反映した `MC delay` / `Force delay`
-- `k`、`V0`
+- 板ごとの `k`、`V0` (CSV の `# force_plates=` にも残る)、板と ch の対応
 - 記録した CSV と、不具合時の `status.json`・エラーメッセージ
 
 ---
@@ -269,6 +344,9 @@ time_s,RHand.X,RHand.X_t,RHand.Y,RHand.Y_t,...,Force.V,Force.V_t,Force.N,Force.N
 - 全サンプルを1回ずつ記録する(旧 v1 形式は一定周期で最新値を並べていたため、取りこぼしと重複があった)
 - 時刻は µs まで記録
 - `<name>_t` 列は `time_s` と同じ値(v1 との互換用)
+- 末尾に `# end_rows=` `# end_samples_lost=` `# end_gl7000_overflows=` `# end_natnet_frames_dropped_total=` など
+  記録の完全性の情報を書く (dropped は起動以降の累計)
+- 既存ファイルは上書きしない (同名なら `_2`, `_3` … を付ける)。約 1 秒ごとにディスクへ書き出す
 - pandas なら `pd.read_csv(path, comment='#')`。チャンネルごとに `dropna` して使う
 - Replay は v1 形式の CSV も読める
 
@@ -279,5 +357,6 @@ time_s,RHand.X,RHand.X_t,RHand.Y,RHand.Y_t,...,Force.V,Force.V_t,Force.N,Force.N
 | チャンネル | 内容 |
 |---|---|
 | `<ターゲット名>.X/Y/Z` | 追加したボーン/剛体の座標 [m](ボーン名、剛体名。スケルトンが複数あれば `<スケルトン名>.<ボーン名>`) |
+| `Motive.Frame` | Motive のフレーム番号 (MC の各フレーム。Take との突き合わせ用。グラフでは既定で非表示) |
 | Force.V | 電圧 [V] |
 | Force.N | 力 [N](校正係数設定時のみ) |

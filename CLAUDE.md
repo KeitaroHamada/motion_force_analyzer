@@ -57,7 +57,8 @@ motion_force_analyzer/
    ├ Recorder.h/.cpp      CSV記録 (別スレッド、v2 イベント行形式)
    ├ Player.h/.cpp        CSV再生 (v1/v2 両対応)
    ├ Sync.h/.cpp          2チャンネルを共通時刻グリッドに線形補間
-   └ ImpactAnalysis.h/.cpp 衝撃試験から MC と床反力の残留遅延を推定
+   ├ ImpactAnalysis.h/.cpp 衝撃試験から MC と床反力の残留遅延を推定
+   └ CprAnalysis.h/.cpp   胸骨圧迫 (ばね板): 変位・速度・パワー・仕事、F-d の線形性、サイクル
 ```
 
 Arduino (GIGA R1) による床反力入力は 2026-11 に廃止した(SerialSource とスケッチは削除。
@@ -173,18 +174,56 @@ Phase 2 で追加:
   記録データはリポジトリ外の `C:/Users/r04i28/Documents/mfa_data/2026-12-09/` (内容は同フォルダの README.txt)
 - `--gl7000-scan SEC`: 全アナログ ch を DC/指定レンジで ON にし、FIFO で SEC 秒読んで ch ごとの
   min/max/平均と 0.5s ごとのタイムラインを表示して終了 (`GL7000Source::scanChannels`)。配線確認用
-- 自己テスト `MotionForceAnalyzerTests` (記録→再生往復、v1 読込、補間、衝撃遅延推定)
+- 自己テスト `MotionForceAnalyzerTests` (記録→再生往復、v1 読込、補間、衝撃遅延推定、上書き防止、CPR 解析)
+- 2026-12-16 追加 (胸骨圧迫の本番準備):
+  - 生データ保存: Recorder は既存ファイルを上書きせず `_2`… を付ける、親フォルダ作成、約 1 秒ごと flush、
+    失敗を UI に表示、末尾に `# end_rows/end_samples_lost/end_gl7000_overflows/end_natnet_frames_dropped_total`。
+    既定の記録先 `%USERPROFILE%/Documents/mfa_data/<日付>/cpr01.csv`
+  - Motive Take 同時録画: 記録開始/停止で NatNet `SetRecordTakeName,<CSV名>` / `StartRecording` / `StopRecording`
+    (UI チェック「Motive Take も録画」、CLI `--no-motive-record` で無効)。2026-12-16 実機で応答 0 (受理) を確認
+  - `Motive.Frame` チャンネル (iFrame) を記録、iFrame の飛びを `natnet_frames_dropped` として数える
+  - スケルトン全ボーン追加 (UI `Add all bones` / `--target sk:<名>:*`)。チャンネルが多いので Show / Targets は折り返し
+  - メタデータに `natnet_rigid_bodies` `natnet_skeletons` `motive_take` `start_local_time` など
+  - CPR analysis (Replay / CLI `--cpr`): 模型を CH2-3 の床反力計に載せ、板の剛体の位置を主成分軸に射影して d、
+    4 次 zero-phase Butterworth (10Hz) 後の中心差分で v、P = F v、W = ∫P dt。F-d の回帰 (全体/圧迫中/戻り中)、
+    2 次項の割合、F と d の相関最大の時間ずれ、サイクルごとの深さ・テンポ・W comp/recoil/net。
+    合成データで k・ループ面積・時間ずれ (粘性で ~10ms) を再現することをテストで確認
+  - 床反力計の複数 ch 同時取得: `--gl7000-channel` / UI Channel に `CH2-3=M1+,CH5-3=M2+,CH4-3=Knee,CH3-3=Foot`。
+    板ごとに `Force.<label>.V/N`、`+` の板の合計を `Force.V/N` (同じ FIFO レコードなのでサンプルごとに同時刻)。
+    1 ch・ラベル無しなら従来どおり `Force.V/N`。板ごとの k/V0 (UI 行、Zero は全板、`k from weight` で体重校正)、
+    メタデータ `force_plates`。4 ch・FIFO 1MS で overflow 0・欠損 0・timing ±0.3ms (2026-12-16 実機)
+  - `--gl7000-scan` は 70ch の設定に ~20 秒かかる。計測開始時に `=== SAMPLING STARTED ===` を出すので、
+    それを見てから板を押してもらう (出る前に押すと記録されない。2026-12-16 に 3 回空振りした)
+  - サイクル検出は相対ヒステリシス (谷から 0.3×p95 沈む → 山から 0.3×p95 戻る)。戻りきらない寄りかかり圧迫も数える
+
+## 胸骨圧迫の実機計測 (2026-12-16) — データ: `C:/Users/r04i28/Documents/mfa_data/2026-12-16/` (README.txt あり)
+
+- 床反力計 4 枚 (2×2)。救助者から見て **奥 = 模型、手前 = 膝と足**。Channel 指定:
+  `CH4-3=ML+,CH5-3=MR+,CH3-3=R,CH2-3=L` (奥・左 ML / 奥・右 MR / 手前・右 R / 手前・左 L)
+  各ユニットの CH1/CH2 は同じ板の水平分力らしい (CH3 が鉛直)。ユニット 1〜5 は 4ch、6・7 は 10ch (計 40ch)
+- **板ごとの k [N/V]** (calib02: 62.3kg が各板の中央に立つ): **ML 990 / MR 994 / R 601 / L 614**。
+  CH4-3・CH5-3 (~990) と CH2-3・CH3-3 (~600) で約 1.65 倍違う → 全板同じ k にしないこと。
+  `k from weight` で R を 1021 と誤校正した (乗り切る前に押した等)。膝立ちでも R+L = 体重 −1% (位置依存なし)
+- 床反力計のアンプは別電源。切れていると全 ch が平らで V0 が負側にずれる (CH2-3 が +0.040 → −0.050V)
+- 模型 ≈ 134 N。足が少し床につくが、圧迫中の平均で ΔR+L / F = 0.975〜0.98 → 床への逃げは校正精度以下
+- 結果 (k 補正後): ばね板は押す時 k ≈ 10.5〜10.9 N/mm (r 0.995)、戻る時 8.2〜8.6 N/mm。
+  遅い押し (spring01) でも同じヒステリシス → 粘性でなく摩擦 (±50N 程度)。全体の r = 0.96〜0.975。
+  深いほど k が ~15% 下がる。F が d より ~12ms 先行。cpr01: 58 回 / 110cpm / 44±5mm / W net 3.5 J/回、
+  最初の 7 秒は寄りかかり (残留力 92N)、後半は深さ・力が低下。cpr02: 58 回 / 110cpm / 41±3mm / W net 3.1 J/回
+- spring01 は R の k が誤り (1021) のまま記録。R の N は ×601/1021 で直す (生の V は正しい)。模型側は有効
+- 瞬時には ΔR+L ≠ F (救助者の上半身の加速度)。体の使い方の解析に使える
 
 チャンネル: `<ターゲット名>.X/Y/Z` (MC), Force.V/N (床反力)
 
 ## 既知の制約 / 今後やりたいこと (Phase 2+)
 
 - 胸骨圧迫の評価指標(圧迫の深さ・テンポ・姿勢角度など)の算出
-- 衝撃試験は実機で実施済み (上記)。力の校正も実施済み。未実施: 胸骨圧迫の試し記録、
-  実機での Live 表示遅延 (lag max) の確認。手順は README「実機テスト手順」
+- 衝撃試験・力の校正・胸骨圧迫の記録 (2026-12-16、上記) は実施済み。未実施: cpr03 以降・別の被験者、
+  姿勢 (関節角度) と力の関係の解析、実機での Live 表示遅延 (lag max) の確認
+- spring02 (各深さで静止) は未実施。摩擦があるので静止 (押し込み/戻し) で k がどう見えるか確認したい
 - NatNet: 接続 (Unicast)・フレーム受信 (100Hz)・剛体の座標取得 (時刻間隔 sd 0.08ms、静止ノイズ 0.017mm)
   は実機確認済み。カメラ稼働中も CameraMidExposureTimestamp は 0 (Motive 3.1.0 Beta 1)。
-  スケルトン / 複数ターゲット / Local 座標警告は未確認
+  スケルトン (Skeleton 001, 51 ボーン、Global) と複数ターゲットは 2026-12-16 に確認。Local 座標警告は未確認
 - DataBus にチャンネル削除は無い。ターゲットを外してもチャンネルは残り、更新が止まるだけ
 
 ## コーディング方針
