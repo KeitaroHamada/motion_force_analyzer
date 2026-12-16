@@ -42,6 +42,7 @@ add_executable(MotionForceAnalyzer
     src/Metronome.cpp
     src/Sync.cpp
     src/ImpactAnalysis.cpp
+    src/CprAnalysis.cpp
 )
 
 target_include_directories(MotionForceAnalyzer PRIVATE
@@ -94,10 +95,12 @@ enable_testing()
 add_executable(MotionForceAnalyzerTests
     tests/selftest.cpp
     src/DataBus.cpp
+    src/GL7000Source.cpp
     src/Recorder.cpp
     src/Player.cpp
     src/Sync.cpp
     src/ImpactAnalysis.cpp
+    src/CprAnalysis.cpp
 )
 target_include_directories(MotionForceAnalyzerTests PRIVATE src)
 if(MSVC)

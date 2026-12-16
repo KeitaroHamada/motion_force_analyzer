@@ -16,9 +16,40 @@
 #include "Player.h"
 #include "Sync.h"
 #include "ImpactAnalysis.h"
+#include "CprAnalysis.h"
+#include "GL7000Source.h"
+#include <random>
+#include <cstdio>
 
 static int g_fail = 0;
 #define CHECK(cond) do { if (!(cond)) { std::printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); ++g_fail; } } while (0)
+
+// 床反力計の複数チャンネル指定
+static void testPlateSpec() {
+    std::printf("[plate spec]\n");
+    using PS = GL7000Source::PlateSpec;
+    std::vector<PS> ps;
+    std::string err;
+    CHECK(GL7000Source::parsePlateSpec("CH2-3", ps, &err));
+    CHECK(ps.size() == 1 && ps[0].ch == "CH2-3" && ps[0].label.empty() && !ps[0].sum);
+    CHECK(GL7000Source::plateVoltName(ps, 0) == "Force.V" && GL7000Source::plateForceName(ps, 0) == "Force.N");
+
+    CHECK(GL7000Source::parsePlateSpec(" ch2-3=M1+, CH5-3=M2+ ,CH4-3=Knee,CH3-3=Foot", ps, &err));
+    CHECK(ps.size() == 4);
+    CHECK(ps[0].ch == "CH2-3" && ps[0].label == "M1" && ps[0].sum);
+    CHECK(ps[1].label == "M2" && ps[1].sum);
+    CHECK(ps[2].label == "Knee" && !ps[2].sum);
+    CHECK(GL7000Source::plateForceName(ps, 2) == "Force.Knee.N" && GL7000Source::plateVoltName(ps, 3) == "Force.Foot.V");
+
+    CHECK(GL7000Source::parsePlateSpec("CH2-3+,CH5-3+", ps, &err));   // ラベル無しの複数 → P1, P2
+    CHECK(ps.size() == 2 && ps[0].label == "P1" && ps[1].label == "P2" && ps[1].sum);
+
+    CHECK(!GL7000Source::parsePlateSpec("CH2-3=A,CH2-3=B", ps, &err));   // ch 重複
+    CHECK(!GL7000Source::parsePlateSpec("CH2-3=A,CH5-3=A", ps, &err));   // ラベル重複
+    CHECK(!GL7000Source::parsePlateSpec("CH2-3=M.1", ps, &err));         // '.' は不可
+    CHECK(!GL7000Source::parsePlateSpec("XY", ps, &err));
+    CHECK(!GL7000Source::parsePlateSpec("", ps, &err));
+}
 
 static void testReadSince() {
     std::printf("[DataBus::readSince]\n");
@@ -208,13 +239,132 @@ static void testImpact() {
     CHECK(r.nValid == 0 && !r.message.empty());
 }
 
+
+// 記録は既存ファイルを上書きせず、末尾に完全性の情報を書く
+static void testRecorderNoOverwrite() {
+    std::printf("[Recorder no-overwrite / footer]\n");
+    const std::string path = "selftest_keep.csv";
+    { std::ofstream f(path); f << "precious\n"; }
+    DataBus bus;
+    int c = bus.addChannel("A");
+    Recorder rec(bus);
+    rec.setFooterProvider([] { return std::string("gl7000_overflows=0\n"); });
+    CHECK(rec.start(path, "k=v"));
+    CHECK(rec.path() != path);
+    CHECK(rec.path().find("selftest_keep_2.csv") != std::string::npos);
+    double t0 = NowSeconds();
+    for (int i = 0; i < 10; ++i) bus.push(c, t0 + i * 0.01, i);
+    rec.stop();
+    std::string first;
+    { std::ifstream f(path); std::getline(f, first); }
+    CHECK(first == "precious");
+    Player p;
+    CHECK(p.load(rec.path()));
+    CHECK(p.channelTimes(0).size() == 10);
+    CHECK(p.metadata().count("end_rows") && p.metadata().at("end_rows") == "10");
+    CHECK(p.metadata().count("end_samples_lost") && p.metadata().at("end_samples_lost") == "0");
+    CHECK(p.metadata().count("end_gl7000_overflows"));
+    std::remove(path.c_str());
+    std::remove(rec.path().c_str());
+}
+
+// 合成した胸骨圧迫: 板が傾いた軸に沿って (1-cos) で沈み、F = k d + k2 d^2 + c v
+struct CprCase { CprResult r; double expNetPerCycle; };
+static CprCase runCprCase(double k, double k2, double c, int nComp, double bpm) {
+    const double A = 0.05, f = bpm / 60.0, w = 2 * 3.14159265358979 * f;
+    const double rest = 1.5, T = rest * 2 + nComp / f;
+    const double tilt = 5.0 * 3.14159265358979 / 180.0;
+    const double u[3] = { std::sin(tilt), -std::cos(tilt), 0.0 };   // 圧迫方向 (ほぼ -Y)
+    const double p0[3] = { 0.10, 0.85, -0.20 };
+    std::mt19937 rng(1);
+    std::normal_distribution<double> nMc(0.0, 0.00002), nF(0.0, 0.5);
+    auto dAt = [&](double t, double& d, double& v) {
+        double s = t - rest;
+        if (s < 0 || s > nComp / f) { d = 0; v = 0; return; }
+        d = A * 0.5 * (1 - std::cos(w * s));
+        v = A * 0.5 * w * std::sin(w * s);
+    };
+    std::vector<double> tm, x, y, z, tf, F;
+    for (double t = 0; t <= T; t += 0.01) {        // MC 100Hz
+        double d, v; dAt(t, d, v);
+        tm.push_back(t);
+        x.push_back(p0[0] + u[0] * d + nMc(rng));
+        y.push_back(p0[1] + u[1] * d + nMc(rng));
+        z.push_back(p0[2] + u[2] * d + nMc(rng));
+    }
+    for (double t = 0; t <= T; t += 0.002) {       // 力 500Hz (GL7000 2MS)
+        double d, v; dAt(t, d, v);
+        tf.push_back(t);
+        F.push_back(k * d + k2 * d * d + c * v + nF(rng));
+    }
+    CprCase cc;
+    cc.r = analyzeCpr(tm, x, tm, y, tm, z, tf, F);
+    // 粘性項 c v が 1 周期に失う仕事 = c ∫ v^2 dt = c (A/2)^2 w^2 / (2 f)
+    cc.expNetPerCycle = c * (A / 2) * (A / 2) * w * w / (2 * f);
+    return cc;
+}
+
+static void testCpr() {
+    std::printf("[CPR analysis]\n");
+    {   // 線形ばね + 粘性
+        CprCase cc = runCprCase(10000.0, 0.0, 100.0, 20, 110.0);
+        const CprResult& r = cc.r;
+        std::printf("  linear+damping: ok=%d k=%.3f N/mm r=%.5f quad=%.2f%% tilt=%.2f lag=%.2fms cycles=%zu depth=%.2fmm rate=%.1f\n"
+                    "                  Wcomp=%.3f Wrec=%.3f Wnet=%.4f (exp %.4f) msg=%s\n",
+                    r.ok, r.all.k * 1e-3, r.all.r, r.quadNonlinPct, r.tiltDeg, r.bestLagMs, r.cycles.size(),
+                    r.meanDepth * 1e3, r.meanRateCpm, r.meanWComp, r.meanWRecoil, r.meanWNet, cc.expNetPerCycle,
+                    r.message.c_str());
+        CHECK(r.ok);
+        CHECK(std::fabs(r.tiltDeg - 5.0) < 0.5);
+        CHECK(std::fabs(r.all.k * 1e-3 - 10.0) < 0.3);
+        CHECK(r.all.r > 0.99);
+        CHECK(r.cycles.size() == 20);
+        CHECK(std::fabs(r.meanDepth - 0.05) < 0.001);
+        CHECK(std::fabs(r.meanRateCpm - 110.0) < 1.0);
+        CHECK(std::fabs(r.meanWNet - cc.expNetPerCycle) < 0.1 * cc.expNetPerCycle);
+        // 圧迫相の仕事 ≈ k A^2 / 2 + 粘性の半分
+        CHECK(std::fabs(r.meanWComp - (10000.0 * 0.05 * 0.05 / 2 + cc.expNetPerCycle / 2)) < 0.3);
+        // 力は変位より φ/ω (atan(cω/k)/ω ≈ 10ms) 先行
+        CHECK(r.bestLagMs > 7.0 && r.bestLagMs < 13.0);
+    }
+    {   // 純粋な線形ばね: ループ面積 ~0、ずれ ~0、2 次項 ~0
+        CprCase cc = runCprCase(10000.0, 0.0, 0.0, 15, 100.0);
+        const CprResult& r = cc.r;
+        std::printf("  pure spring: k=%.3f r=%.6f quad=%.2f%% lag=%.2fms Wnet=%.4f\n",
+                    r.all.k * 1e-3, r.all.r, r.quadNonlinPct, r.bestLagMs, r.meanWNet);
+        CHECK(r.all.r > 0.999);
+        CHECK(r.quadNonlinPct < 1.0);
+        CHECK(std::fabs(r.bestLagMs) < 1.5);
+        CHECK(std::fabs(r.meanWNet) < 0.05);
+        CHECK(std::fabs(r.comp.k - r.recoil.k) < 0.02 * r.all.k);
+    }
+    {   // 硬化ばね: 2 次項が見える
+        CprCase cc = runCprCase(6000.0, 120000.0, 0.0, 15, 100.0);
+        const CprResult& r = cc.r;
+        std::printf("  hardening spring: k=%.3f r=%.5f quad=%.2f%%\n", r.all.k * 1e-3, r.all.r, r.quadNonlinPct);
+        CHECK(r.quadNonlinPct > 50.0);   // 120000*0.05 / 6000 = 100%
+    }
+    {   // 低域通過: 直流と低周波は通し、高周波は落とす
+        std::vector<double> x;
+        for (int i = 0; i < 2000; ++i) x.push_back(1.0 + std::sin(2 * 3.14159265 * 2.0 * i / 200.0) + 0.5 * std::sin(2 * 3.14159265 * 60.0 * i / 200.0));
+        auto yv = lowpassZeroPhase(x, 200.0, 10.0);
+        double err = 0;
+        for (int i = 200; i < 1800; ++i) err = std::max(err, std::fabs(yv[i] - (1.0 + std::sin(2 * 3.14159265 * 2.0 * i / 200.0))));
+        std::printf("  lowpass max err %.4f\n", err);
+        CHECK(err < 0.03);
+    }
+}
+
 int main() {
+    testPlateSpec();
     testReadSince();
     testSnapshotRange();
     testRecordRoundTrip();
     testPlayerV1();
     testResample();
     testImpact();
+    testRecorderNoOverwrite();
+    testCpr();
     std::printf(g_fail ? "%d FAILED\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }
