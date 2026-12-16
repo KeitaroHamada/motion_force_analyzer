@@ -80,7 +80,13 @@ bool Player::load(const std::string& path) {
     double tMin = 1e300, tMax = -1e300;
     while (std::getline(ifs, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty() || line[0] == '#') continue;
+        if (line.empty()) continue;
+        if (line[0] == '#') {   // 末尾の "# end_..." など
+            std::string body = trim(line.substr(1));
+            size_t eq = body.find('=');
+            if (eq != std::string::npos) meta_[trim(body.substr(0, eq))] = trim(body.substr(eq + 1));
+            continue;
+        }
         auto cols = splitCsv(line);
         double t;
         if (cols.empty() || !parseDouble(cols[0], t)) continue;

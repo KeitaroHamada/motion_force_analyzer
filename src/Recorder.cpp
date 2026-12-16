@@ -6,14 +6,43 @@
 #include <vector>
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 
 Recorder::Recorder(DataBus& bus) : bus_(bus) {}
 
 Recorder::~Recorder() { stop(); }
 
+std::string Recorder::uniquePath(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path p = fs::u8path(path);
+    if (!fs::exists(p, ec)) return path;
+    fs::path dir = p.parent_path();
+    std::string stem = p.stem().u8string(), ext = p.extension().u8string();
+    for (int n = 2; n < 10000; ++n) {
+        fs::path q = dir / fs::u8path(stem + "_" + std::to_string(n) + ext);
+        if (!fs::exists(q, ec)) return q.u8string();
+    }
+    return path;   // ここには来ない想定
+}
+
 bool Recorder::start(const std::string& path, const std::string& metadata) {
     if (recording_.load()) return false;
-    path_ = path;
+    if (thread_.joinable()) thread_.join();
+    setError("");
+    if (path.empty()) { setError("CSV のパスが空です"); return false; }
+
+    // 親フォルダを作り、既存ファイルは上書きしない
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path parent = fs::u8path(path).parent_path();
+    if (!parent.empty()) fs::create_directories(parent, ec);
+    path_ = uniquePath(path);
+    ofs_.close();
+    ofs_.clear();
+    ofs_.open(fs::u8path(path_), std::ios::out | std::ios::trunc);
+    if (!ofs_) { setError("CSV を開けません: " + path_); return false; }
+
     metadata_ = metadata;
     // 記録範囲の起点はここ(呼び出し側スレッド)で確定する。スレッド内で取ると、
     // start() が返ってからスレッドが動き出すまでに push されたサンプルを落とす
@@ -25,6 +54,7 @@ bool Recorder::start(const std::string& path, const std::string& metadata) {
     }
     rows_.store(0);
     lost_.store(0);
+    startTime_ = NowSeconds();
     recording_.store(true);
     thread_ = std::thread(&Recorder::loop, this);
     return true;
@@ -40,8 +70,7 @@ namespace {
 }
 
 void Recorder::loop() {
-    std::ofstream ofs(path_, std::ios::out | std::ios::trunc);
-    if (!ofs) { recording_.store(false); return; }
+    std::ofstream& ofs = ofs_;
     // 既定の6有効桁だと値の分解能が足りないので桁数を増やす(時刻は %.6f で µs まで書く)
     ofs.precision(9);
 
@@ -109,6 +138,8 @@ void Recorder::loop() {
     };
 
     auto next = std::chrono::steady_clock::now();
+    auto lastFlush = next;
+    bool writeErrorReported = false;
     for (;;) {
         bool stopping = !recording_.load();
 
@@ -127,9 +158,38 @@ void Recorder::loop() {
         }
         writeUpTo(NowSeconds() - holdback);
 
+        // 約 1 秒ごとにディスクへ (アプリが落ちても直前までのデータが残る)
+        auto nowTp = std::chrono::steady_clock::now();
+        if (nowTp - lastFlush >= std::chrono::seconds(1)) {
+            ofs.flush();
+            lastFlush = nowTp;
+            if (!ofs && !writeErrorReported) {
+                setError("CSV への書き込みに失敗しました (ディスク容量・権限を確認): " + path_);
+                writeErrorReported = true;
+            }
+        }
+
         next += period;
         std::this_thread::sleep_until(next);
     }
+    // ---- 末尾: 記録の完全性を後から確認するための情報 ----
+    char durBuf[64];
+    std::snprintf(durBuf, sizeof(durBuf), "%.3f", NowSeconds() - startTime_);
+    ofs << "# end_rows=" << rows_.load() << "\n";
+    ofs << "# end_samples_lost=" << lost_.load() << "\n";
+    ofs << "# end_wall_duration_s=" << durBuf << "\n";
+    if (footer_) {
+        std::string f = footer_();
+        size_t s0 = 0;
+        while (s0 < f.size()) {
+            size_t nl = f.find('\n', s0);
+            std::string line = f.substr(s0, nl == std::string::npos ? std::string::npos : nl - s0);
+            if (!line.empty()) ofs << "# end_" << line << "\n";
+            if (nl == std::string::npos) break;
+            s0 = nl + 1;
+        }
+    }
     ofs.flush();
+    if (!ofs) setError("CSV への書き込みに失敗しました: " + path_);
     ofs.close();
 }
