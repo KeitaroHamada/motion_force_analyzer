@@ -262,6 +262,8 @@ struct CliArgs {
     std::string status = "status.json"; // --status path.json ("" で無効)
     bool        calibSet = false;    // --calib K  (力の校正係数 [N/V])
     double      calib = 0.0;
+    std::string plateK;              // --plate-k ML=990,R=601 (板ごとの k。ラベル無しの板は ch 名)
+    double      weightKg = 55.0;     // --weight-kg M (体重校正の初期値 [kg])
     bool        zeroSet = false;     // --zero-offset V0 (無負荷時の電圧 [V])
     double      zeroOffset = 0.0;
     bool        noExposureTime = false; // --no-exposure-time (MC を受信時刻で記録)
@@ -311,6 +313,8 @@ static CliArgs parseArgs(int argc, char** argv) {
         else if (s == "--duration")   { a.durationSet = true; a.duration = std::atof(val("60").c_str()); }
         else if (s == "--status")     a.status = val("status.json");
         else if (s == "--calib")      { a.calibSet = true; a.calib = std::atof(val("0").c_str()); }
+        else if (s == "--plate-k")    a.plateK = val("");
+        else if (s == "--weight-kg")  a.weightKg = std::atof(val("55").c_str());
         else if (s == "--zero-offset"){ a.zeroSet = true; a.zeroOffset = std::atof(val("0").c_str()); }
         else if (s == "--no-exposure-time") a.noExposureTime = true;
         else if (s == "--mc-delay-ms")    a.mcDelayMs = std::atof(val("0").c_str());
@@ -473,7 +477,7 @@ int main(int argc, char** argv) {
     std::vector<GL7000Source::PlateSpec> plateSpecs;
     std::vector<PlateCal> plateCal;
     std::string plateSpecErr, plateSpecParsed = "\x01";
-    double weightKg = 55.0;           // 体重校正: 乗る人の質量 [kg]
+    double weightKg = cli.weightKg;   // 体重校正: 乗る人の質量 [kg]
     int    weightPlate = 0;
     std::string weightMsg;
     auto plateKey = [](const GL7000Source::PlateSpec& p) { return p.label.empty() ? p.ch : p.label; };
@@ -524,6 +528,20 @@ int main(int argc, char** argv) {
     // (--calib / --zero-offset は全部の板に同じ値)
     syncPlates();
     if (!plateSpecErr.empty()) std::fprintf(stderr, "--gl7000-channel: %s\n", plateSpecErr.c_str());
+    // --plate-k: 板ごとの k を上書き。適用できない項目は警告する
+    for (size_t pos = 0; pos < cli.plateK.size();) {
+        size_t end = cli.plateK.find(',', pos);
+        if (end == std::string::npos) end = cli.plateK.size();
+        std::string item = cli.plateK.substr(pos, end - pos);
+        pos = end + 1;
+        size_t eq = item.find('=');
+        double k = eq == std::string::npos ? 0.0 : std::atof(item.c_str() + eq + 1);
+        bool found = false;
+        if (k > 0.0)
+            for (auto& c : plateCal)
+                if (c.key == item.substr(0, eq)) { c.k = k; found = true; }
+        if (!found) std::fprintf(stderr, "--plate-k: '%s' を適用できません (板のラベル=正の数)\n", item.c_str());
+    }
     auto applyPlateCal = [&]() {
         for (size_t i = 0; i < plateCal.size(); ++i)
             gl7000.setPlateCalibration((int)i, plateCal[i].k, plateCal[i].v0);

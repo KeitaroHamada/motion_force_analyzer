@@ -178,6 +178,7 @@ MotionForceAnalyzer.exe --autostart --duration 60 --record trial01.csv ^
 | `--status path.json` | 状態ファイル(既定 `status.json`、`""` で無効) |
 | `--impact CSV` `--impact-mc NAME` `--impact-force NAME` | 衝撃試験の CSV を解析して JSON を出力し終了(既定: 最初の `*.Y` と `Force.N`→`Force.V`) |
 | `--cpr CSV` `--cpr-plate NAME` `--cpr-force NAME` `--cpr-cutoff HZ` `--cpr-axis pca\|y` | 胸骨圧迫 (ばね板) の CSV を解析し、JSON を出力 + `_cpr_*.csv/json` を書いて終了(既定: 記録時の最初の剛体と Force.N) |
+| `--plate-k ML=990,MR=994,R=601,L=614` `--weight-kg M` | 板ごとの k [N/V] と、体重校正 (k from weight) の体重の初期値。V0 は起動後に Zero で入れる |
 | `--no-motive-record` | 記録開始/停止時に Motive へ Take 録画のコマンドを送らない |
 | `--target sk:<スケルトン>:*` | スケルトンの全ボーンを追加 |
 
